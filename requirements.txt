@@ -1,5 +1,5 @@
-streamlit
-yfinance
-pandas
-numpy
-google-generativeai>=0.8.0
+streamlit>=1.39.0
+pandas>=2.2.0
+numpy>=1.26.0
+yfinance>=0.2.40
+cryptography>=42.0.0
