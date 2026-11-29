@@ -9,12 +9,14 @@ from core_crypto import (
     now_jst, now_utc, normalize_symbol, resolve_crypto_metadata,
     round_crypto_px, fmt_usdt, fmt_jpy, fmt_dual_px, fmt_qty, get_crypto_session_regime,
     fetch_usdjpy_rate, fetch_fear_and_greed, fetch_crypto_derivatives_metrics,
+    fetch_crypto_oi_quadrant, fetch_orderbook_depth, evaluate_btc_market_regime,
     fetch_crypto_5m_cached, fetch_crypto_1m_cached, fetch_crypto_15m_cached, fetch_crypto_1d_cached,
     fetch_crypto_news_feed, load_symbol_intel, sync_dd_to_shared,
     db_get, db_set, call_real_llm_api, load_gemini_cfg
 )
 
-CRYPTO_LEDGER_KEY = "crypto_dd_forecast_ledger_v3"
+CRYPTO_LEDGER_KEY = "crypto_dd_forecast_ledger_v4"
+
 
 # =========================================================================
 # 1. CSS（スマホ横並び最適化・高密度プロ端末デザイン）
@@ -74,10 +76,8 @@ def _inject_crypto_dd_css():
         '.dd-guide-box{background:#111827;border:1px solid rgba(56,189,248,.22);border-left:2.5px solid #38bdf8;padding:8px 10px;border-radius:7px;font-size:10.8px;line-height:1.6;color:#e0f2fe;}'
         '.dd-memo-box{background:#0b1120;border:1px solid rgba(148,163,184,.12);border-left:2.5px solid #38bdf8;padding:9px 11px;border-radius:7px;margin-bottom:8px;font-size:11.3px;line-height:1.68;color:#f1f5f9;}'
         '.dd-dark-box{background:#0b1120;border:1px solid rgba(148,163,184,.10);padding:8px 10px;border-radius:7px;margin-bottom:7px;font-size:11px;line-height:1.58;color:#cbd5e1;}'
-        '.dd-dow-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin-top:5px;}'
-        '.dd-dow-cell{background:#111827;border:1px solid rgba(148,163,184,.10);border-radius:5px;padding:5px 3px;text-align:center;font-variant-numeric:tabular-nums;}'
         '.dd-ev-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-top:6px;}'
-        '.dd-ws-badge{display:flex;align-items:center;justify-content:space-between;background:#0b1120;border:1px solid rgba(16,185,129,.28);border-left:2.5px solid #10b981;border-radius:5px;padding:2.5px 8px;margin:1px 0 3px 0;font-family:"JetBrains Mono",monospace;font-size:9.5px;color:#6ee7b7;}'
+        '.dd-ext-link{display:inline-flex;align-items:center;justify-content:center;padding:4px 8px;border-radius:5px;background:#0f172a;border:1px solid rgba(56,189,248,.35);color:#7dd3fc!important;text-decoration:none!important;font-family:"JetBrains Mono",monospace;font-size:9.8px;font-weight:700;}'
         'iframe[height="0"]{display:none!important;height:0!important;margin:0!important;padding:0!important;}'
         '@media (min-width:768px){.dd-sc-stack{grid-template-columns:repeat(3,1fr);}}'
         '@media (max-width:640px){'
@@ -88,32 +88,37 @@ def _inject_crypto_dd_css():
     )
     st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
 
-# =========================================================================
-# 2. 確率・モンテカルロ・コピーバー・時計・非破壊パッチ
-# =========================================================================
-def _norm_cdf(x: float) -> float:
-    return 0.5 * math.erfc(-x / math.sqrt(2.0))
 
-def _calc_first_passage_prob(curr_px: float, target_px: float, rem_sigma_pct: float, rem_drift_pct: float = 0.0) -> float:
-    if curr_px <= 0 or target_px <= 0:
-        return 0.0
-    raw_dist = (target_px - curr_px) / curr_px
-    if abs(raw_dist) <= 1e-6:
-        return 99.0
-    b, mu_t = (raw_dist, rem_drift_pct) if raw_dist > 0 else (-raw_dist, -rem_drift_pct)
-    sig_t = max(rem_sigma_pct, 1e-4)
-    prob = (_norm_cdf((-b + mu_t) / sig_t) + math.exp(min((2.0 * mu_t * b) / (sig_t ** 2), 50.0)) * _norm_cdf((-b - mu_t) / sig_t)) * 100.0
-    return round(float(np.clip(prob, 1.0, 99.0)), 1)
-
-def _run_vectorized_mc_crypto(curr_px: float, tp_px: float, sl_px: float, bull_trig: float, bear_trig: float, rem_sigma_pct: float, rem_drift_pct: float, n_steps: int = 36, n_paths: int = 500) -> dict:
+# =========================================================================
+# 2. 非定常ボラティリティ・ファットテール モンテカルロ ＆ ツールバー
+# =========================================================================
+def _run_nonstationary_mc_crypto(
+    curr_px: float,
+    tp_px: float,
+    sl_px: float,
+    bull_trig: float,
+    bear_trig: float,
+    slot_stds_rem: list,
+    rem_drift_pct: float,
+    n_paths: int = 500,
+) -> dict:
+    """UTC時間帯別ボラ曲線（アジア低ボラ→NY高ボラ）とdf=3.5ファットテール+Jumpを反映した非定常MC"""
     if curr_px <= 0:
         return {"valid": False, "tb_tp_prob": 50.0, "tp_touch_prob": 50.0, "sl_touch_prob": 50.0, "p_bull": 25.0, "p_range": 45.0, "p_fade": 10.0, "p_bear": 20.0}
-    n_rem = max(4, min(int(n_steps), 96))
-    step_sig = max(rem_sigma_pct / math.sqrt(n_rem), 0.0005)
+
+    stds_arr = np.array([max(float(s), 0.0025) for s in (slot_stds_rem or [0.012] * 24)], dtype=float)
+    n_rem = max(4, min(len(stds_arr), 96))
+    stds_arr = stds_arr[:n_rem]
+    # 各15分ステップの局所ボラティリティへ正規化
+    step_sigs = np.clip(stds_arr * 0.36, 0.0008, 0.035)
     step_mu = rem_drift_pct / n_rem
+
     rng = np.random.default_rng(42)
-    z_t = rng.standard_t(5, size=(n_paths, n_rem)) / math.sqrt(5.0 / 3.0)
-    rets = np.clip(step_mu + step_sig * z_t, -0.18, 0.18)
+    # df=3.5のスチューデントt分布（標準偏差1へ正規化）＋稀な急変動Jump成分
+    z_t = rng.standard_t(3.5, size=(n_paths, n_rem)) / math.sqrt(3.5 / 1.5)
+    jump_mask = rng.random((n_paths, n_rem)) < 0.015
+    jump_shock = rng.normal(0.0, 2.2, size=(n_paths, n_rem)) * jump_mask
+    rets = np.clip(step_mu + (z_t + jump_shock) * step_sigs[None, :], -0.22, 0.22)
     paths = curr_px * np.cumprod(1.0 + rets, axis=1)
 
     if curr_px <= sl_px:
@@ -156,6 +161,7 @@ def _run_vectorized_mc_crypto(curr_px: float, tp_px: float, sl_px: float, bull_t
         "p_fade": pf,
         "p_bear": pbr,
     }
+
 
 def _render_copy_toolbar(items: list, height: int = 34):
     if not items:
@@ -204,10 +210,30 @@ def _render_copy_toolbar(items: list, height: int = 34):
     </script></body></html>"""
     components.html(html_code, height=height)
 
-def _render_live_clock(sync_interval: int = 15, active: bool = True):
-    dot_col, st_lbl, b_col, l_col = ("#10b981", "LIVE SYNC", "rgba(16,185,129,.22)", "#6ee7b7") if active else ("#64748b", "STATIC HOLD", "rgba(148,163,184,.12)", "#94a3b8")
-    r_html = f'PATCH <span id="cd" class="cnt">{sync_interval}s</span>' if active else '<span>手動同期モード</span>'
-    components.html(f"""<!DOCTYPE html><html><head><meta charset="UTF-8"><style>html,body{{width:100%;margin:0;padding:0;background:#050811;font-family:'JetBrains Mono',monospace;font-variant-numeric:tabular-nums;}}.bar{{display:flex;justify-content:space-between;align-items:center;background:#0b1120;border:1px solid {b_col};border-radius:6px;padding:2px 8px;font-size:9.3px;color:#e2e8f0;}}.dot{{width:5px;height:5px;background:{dot_col};border-radius:50%;display:inline-block;margin-right:5px;}}.left{{display:flex;align-items:center;color:{l_col};font-weight:700;}}.right{{color:#64748b;font-size:8.8px;}}.cnt{{color:#38bdf8;font-weight:700;}}</style></head><body><div class="bar"><div class="left"><span class="dot"></span>{st_lbl} <span id="clk" style="margin-left:6px;color:#f8fafc;">--:--:--</span> JST</div><div class="right">{r_html}</div></div><script>var rem={sync_interval},act={'true' if active else 'false'};window.addEventListener('message',function(ev){{try{{if(ev&&ev.data&&ev.data.type==='DD_CLOCK_RESET'){{rem=Number(ev.data.interval)||15;var cd=document.getElementById('cd');if(cd&&act)cd.textContent=rem+'s';}}}}catch(e){{}}}});function tick(){{var n=new Date(),j=new Date(n.getTime()+(n.getTimezoneOffset()+540)*60000);document.getElementById('clk').textContent=String(j.getHours()).padStart(2,'0')+':'+String(j.getMinutes()).padStart(2,'0')+':'+String(j.getSeconds()).padStart(2,'0');if(act){{var cd=document.getElementById('cd');if(cd)cd.textContent=rem+'s';rem=rem>1?rem-1:{sync_interval};}}}}tick();setInterval(tick,1000);</script></body></html>""", height=22)
+
+def _render_unified_status_bar(sym: str, usdjpy: float, usdjpy_diff: float, data_src: str, fetched_at: str, sync_interval: int = 15, active: bool = True):
+    """時計・WS接続案内・データ鮮度を1つの軽量iframeに統合（iframe削減）"""
+    dot_col, st_lbl, b_col, l_col = ("#10b981", "LIVE SYNC", "rgba(16,185,129,.24)", "#6ee7b7") if active else ("#64748b", "STATIC HOLD", "rgba(148,163,184,.14)", "#94a3b8")
+    r_html = f'PATCH <span id="cd" class="cnt">{sync_interval}s</span>' if active else '<span>手動同期</span>'
+    components.html(f"""<!DOCTYPE html><html><head><meta charset="UTF-8"><style>
+      html,body{{width:100%;margin:0;padding:0;background:#050811;font-family:'JetBrains Mono',monospace;font-variant-numeric:tabular-nums;}}
+      .bar{{display:flex;justify-content:space-between;align-items:center;gap:6px;background:#0b1120;border:1px solid {b_col};border-radius:6px;padding:3px 8px;font-size:9.3px;color:#e2e8f0;white-space:nowrap;overflow:hidden;}}
+      .dot{{width:5px;height:5px;background:{dot_col};border-radius:50%;display:inline-block;margin-right:4px;}}
+      .left{{display:flex;align-items:center;color:{l_col};font-weight:700;}}
+      .mid{{color:#94a3b8;font-size:8.8px;overflow:hidden;text-overflow:ellipsis;}}
+      .right{{color:#64748b;font-size:8.8px;flex-shrink:0;}}
+      .cnt{{color:#38bdf8;font-weight:700;}}
+    </style></head><body><div class="bar">
+      <div class="left"><span class="dot"></span>{st_lbl} <span id="clk" style="margin-left:5px;color:#f8fafc;">--:--:--</span> JST</div>
+      <div class="mid">SRC:<b style="color:#7dd3fc;">{html.escape(data_src)}</b>({html.escape(fetched_at)}) | USD/JPY:<b style="color:#fde047;">¥{usdjpy:.2f}</b>({usdjpy_diff:+.2f}%)</div>
+      <div class="right">{r_html}</div>
+    </div><script>
+      var rem={sync_interval},act={'true' if active else 'false'};
+      window.addEventListener('message',function(ev){{try{{if(ev&&ev.data&&ev.data.type==='DD_CLOCK_RESET'){{rem=Number(ev.data.interval)||15;var cd=document.getElementById('cd');if(cd&&act)cd.textContent=rem+'s';}}}}catch(e){{}}}});
+      function tick(){{var n=new Date(),j=new Date(n.getTime()+(n.getTimezoneOffset()+540)*60000);document.getElementById('clk').textContent=String(j.getHours()).padStart(2,'0')+':'+String(j.getMinutes()).padStart(2,'0')+':'+String(j.getSeconds()).padStart(2,'0');if(act){{var cd=document.getElementById('cd');if(cd)cd.textContent=rem+'s';rem=rem>1?rem-1:{sync_interval};}}}}
+      tick();setInterval(tick,1000);
+    </script></body></html>""", height=24)
+
 
 def _dispatch_live_patch(chart_key: str, patch_payload: dict):
     msg_obj = {
@@ -251,8 +277,9 @@ def _dispatch_live_patch(chart_key: str, patch_payload: dict):
     </script></body></html>"""
     components.html(html_bridge, height=0)
 
+
 # =========================================================================
-# 3. ECharts 描画エンジン（超低価格有効数字対応・CVD軸短縮・OKX/Bybit二重WS）
+# 3. ECharts 描画エンジン（enable_ws制御・getOption()完全廃止・500ms rAFスロットル）
 # =========================================================================
 def _render_crypto_echarts(
     option_dict: dict,
@@ -264,6 +291,7 @@ def _render_crypto_echarts(
     pos_ctx: dict = None,
     alert_ctx: dict = None,
     is_dual_grid: bool = True,
+    enable_ws: bool = True,
 ):
     opt_json = json.dumps(option_dict, ensure_ascii=False)
     safe_ck = re.sub(r"[^A-Za-z0-9_\-]", "_", str(chart_key or "cdd_default"))
@@ -272,6 +300,22 @@ def _render_crypto_echarts(
     pos_ctx_js = json.dumps(pos_ctx if isinstance(pos_ctx, dict) else {"active": False}, ensure_ascii=False)
     alert_ctx_js = json.dumps(alert_ctx if isinstance(alert_ctx, dict) else {}, ensure_ascii=False)
 
+    # enable_ws=False の静的チャート（ヒートマップ・VP28等）はWS/タイマーを一切起動しない超軽量レンダリング
+    if not enable_ws:
+        static_html = f"""<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
+        <script src="https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js"></script>
+        <style>html,body,#c{{width:100%;height:100%;margin:0;padding:0;background:#050811;overflow:hidden;}}</style>
+        </head><body><div id="c"></div><script>
+          var chart = echarts.init(document.getElementById('c'), 'dark', {{ renderer: 'canvas', devicePixelRatio: Math.min(window.devicePixelRatio || 2, 2.5) }});
+          var opt = {opt_json};
+          opt.animationDuration = 160;
+          chart.setOption(opt);
+          window.addEventListener('resize', function() {{ chart.resize(); }});
+        </script></body></html>"""
+        components.html(static_html, height=height)
+        return
+
+    # メインチャート専用：getOption()完全廃止・ローカル配列直接更新・500ms+rAFスロットル
     html_code = f"""<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
     <script src="https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js"></script>
     <style>html,body{{width:100%;height:100%;margin:0;padding:0;background:#050811;overflow:hidden;}}#wrap{{display:flex;flex-direction:column;width:100%;height:100%;background:#050811;overflow:hidden;}}#wrap.force-landscape{{position:fixed!important;top:0!important;left:100vw!important;transform:rotate(90deg)!important;transform-origin:top left!important;z-index:999999!important;}}#top-bar{{height:26px;min-height:26px;max-height:26px;background:#0b1120;border-bottom:1px solid rgba(148,163,184,.10);display:flex;align-items:center;justify-content:space-between;gap:5px;padding:0 6px;box-sizing:border-box;flex-shrink:0;}}#hud-line{{flex:1;min-width:0;font-family:'JetBrains Mono',monospace;font-variant-numeric:tabular-nums;font-size:9.5px;color:#94a3b8;white-space:nowrap;overflow-x:auto;scrollbar-width:none;}}#hud-line::-webkit-scrollbar{{display:none;}}#hud-line b{{color:#f8fafc;}}#ctrl-bar{{display:inline-flex;align-items:center;gap:4px;flex-shrink:0;}}#snd-btn,#rst-btn,#fs-btn{{background:#111827;color:#7dd3fc;border:1px solid rgba(56,189,248,.32);border-radius:4px;padding:1.5px 6px;font-size:9px;font-weight:700;cursor:pointer;font-family:'JetBrains Mono',sans-serif;line-height:1.2;}}#snd-btn{{border-color:rgba(148,163,184,.28);color:#94a3b8;}}#c{{flex:1;min-height:0;width:100%;background:#050811;}}</style>
@@ -287,6 +331,7 @@ def _render_crypto_echarts(
       var USDJPY = {float(usdjpy or 150.0)};
       var POS_CTX = {pos_ctx_js};
       var ALERT_CTX = {alert_ctx_js};
+
       var isUserHovering = false;
       var osOrientationLocked = false;
       var latestPx = null;
@@ -294,7 +339,8 @@ def _render_crypto_echarts(
       var liveCvdDelta = 0.0;
       var whaleBanner = '';
       var whaleExpireTs = 0;
-      var dirty = false;
+      var pxDirty = false;
+      var cvdDirty = false;
       var soundEnabled = false;
       try {{ soundEnabled = (sessionStorage.getItem('cdd_sound_enabled') === '1'); }} catch (e) {{}}
       var audioCtx = null;
@@ -322,10 +368,24 @@ def _render_crypto_echarts(
       }}
 
       var el = document.getElementById('c'), wrap = document.getElementById('wrap'), btn = document.getElementById('fs-btn');
-      var chart = echarts.init(el, 'dark', {{ renderer: 'canvas', devicePixelRatio: Math.min(window.devicePixelRatio || 2, 3) }});
+      var chart = echarts.init(el, 'dark', {{ renderer: 'canvas', devicePixelRatio: Math.min(window.devicePixelRatio || 2, 2.5) }});
       var opt = {opt_json};
-      opt.animationDuration = 200;
-      opt.animationDurationUpdate = 160;
+
+      // JSローカル配列に初期系列データを直接キャッシュ（getOption()を一切呼ばない高速化）
+      var localActual = null;
+      var localOhlc = null;
+      var localCvd = null;
+      if (Array.isArray(opt.series)) {{
+        for (var si = 0; si < opt.series.length; si++) {{
+          var sr = opt.series[si];
+          if (sr.name === '当日実測' && Array.isArray(sr.data)) localActual = sr.data.slice();
+          else if (sr.name === '1分足' && Array.isArray(sr.data)) localOhlc = sr.data.map(function(row) {{ return Array.isArray(row) ? row.slice() : row; }});
+          else if (sr.name === '疑似CVD' && Array.isArray(sr.data)) localCvd = sr.data.slice();
+        }}
+      }}
+
+      opt.animationDuration = 180;
+      opt.animationDurationUpdate = 140;
       if (opt.legend) {{
         Object.assign(opt.legend, {{ type: 'scroll', top: 2, left: 6, right: 8, pageIconColor: '#7dd3fc', pageIconInactiveColor: '#475569', pageTextStyle: {{ color: '#94a3b8', fontSize: 9 }} }});
       }}
@@ -367,17 +427,19 @@ def _render_crypto_echarts(
       var zs = savedZoom ? savedZoom.start : 0, ze = savedZoom ? savedZoom.end : 100;
       var xt = IS_DUAL ? [0, 1] : 0;
       opt.dataZoom = [
-        {{ type: 'inside', xAxisIndex: xt, filterMode: 'none', throttle: 16, start: zs, end: ze }},
-        {{ type: 'slider', show: false, xAxisIndex: xt, filterMode: 'none', throttle: 16, height: 16, bottom: 5, start: zs, end: ze }}
+        {{ type: 'inside', xAxisIndex: xt, filterMode: 'none', throttle: 24, start: zs, end: ze }},
+        {{ type: 'slider', show: false, xAxisIndex: xt, filterMode: 'none', throttle: 24, height: 16, bottom: 5, start: zs, end: ze }}
       ];
       chart.setOption(opt);
 
       chart.getZr().on('mousemove', function() {{ isUserHovering = true; }});
       chart.getZr().on('globalout', function() {{ isUserHovering = false; }});
-      chart.on('datazoom', function() {{
+      chart.on('datazoom', function(ev) {{
         try {{
-          var d0 = chart.getOption().dataZoom[0];
-          if (typeof d0.start === 'number' && typeof d0.end === 'number') sessionStorage.setItem(STORAGE_KEY, JSON.stringify({{ start: d0.start, end: d0.end }}));
+          var b = (ev && ev.batch && ev.batch[0]) ? ev.batch[0] : ev;
+          if (b && typeof b.start === 'number' && typeof b.end === 'number') {{
+            sessionStorage.setItem(STORAGE_KEY, JSON.stringify({{ start: b.start, end: b.end }}));
+          }}
         }} catch (e) {{}}
       }});
 
@@ -462,6 +524,7 @@ def _render_crypto_echarts(
         return ' &nbsp;|&nbsp; <span style="color:#fde047;font-weight:800;">POS:</span> <b style="color:' + pCol + ';">' + pSgn + '¥' + Math.round(Math.abs(pnlJpy)).toLocaleString() + ' (' + (rm >= 0 ? '+' : '') + rm.toFixed(2) + 'R)</b>';
       }}
 
+      // Python側15秒パッチ受信（ローカルキャッシュ配列も同時同期）
       window.addEventListener('message', function(ev) {{
         try {{
           var d = ev.data;
@@ -470,24 +533,27 @@ def _render_crypto_echarts(
           var p = d.payload || {{}};
           if (p.pos_ctx) POS_CTX = p.pos_ctx;
           if (p.alert_ctx) ALERT_CTX = p.alert_ctx;
-          var curOpt = chart.getOption();
-          if (!curOpt || !Array.isArray(curOpt.series)) return;
           var sMap = p.series_map || {{}}, elMap = p.end_labels || {{}}, patchSeries = [];
-          for (var i = 0; i < curOpt.series.length; i++) {{
-            var s = curOpt.series[i], sName = s.name;
-            if (Object.prototype.hasOwnProperty.call(sMap, sName)) {{
-              var nd = sMap[sName];
-              if (latestPx !== null && latestPx > 0 && Array.isArray(nd) && !IS_1M_MODE && sName === '当日実測') {{
-                nd = nd.slice();
+          Object.keys(sMap).forEach(function(sName) {{
+            var nd = sMap[sName];
+            if (!Array.isArray(nd)) return;
+            if (sName === '当日実測') {{
+              nd = nd.slice();
+              if (latestPx !== null && latestPx > 0 && !IS_1M_MODE) {{
                 for (var j = nd.length - 1; j >= 0; j--) {{
                   if (nd[j] !== null && nd[j] !== undefined) {{ nd[j] = latestPx; break; }}
                 }}
               }}
-              var obj = {{ id: s.id || sName, name: sName, data: nd }};
-              if (Object.prototype.hasOwnProperty.call(elMap, sName)) obj.endLabel = {{ formatter: elMap[sName] }};
-              patchSeries.push(obj);
+              localActual = nd.slice();
+            }} else if (sName === '1分足') {{
+              localOhlc = nd.map(function(row) {{ return Array.isArray(row) ? row.slice() : row; }});
+            }} else if (sName === '疑似CVD') {{
+              localCvd = nd.slice();
             }}
-          }}
+            var obj = {{ id: sName, name: sName, data: nd }};
+            if (Object.prototype.hasOwnProperty.call(elMap, sName)) obj.endLabel = {{ formatter: elMap[sName] }};
+            patchSeries.push(obj);
+          }});
           var optPatch = {{}};
           if (patchSeries.length > 0) optPatch.series = patchSeries;
           if (Array.isArray(p.x_times) && p.x_times.length > 0) optPatch.xAxis = [{{ data: p.x_times }}, {{ data: p.x_times }}];
@@ -523,27 +589,30 @@ def _render_crypto_echarts(
             var ch = msg && msg.arg ? msg.arg.channel : '';
             if (ch === 'tickers' && Array.isArray(msg.data) && msg.data.length > 0) {{
               var px = Number(msg.data[0].last);
-              if (!isNaN(px) && px > 0) {{
+              if (!isNaN(px) && px > 0 && px !== latestPx) {{
                 if (latestPx !== null) prevTickPx = latestPx;
                 latestPx = px;
-                dirty = true;
+                pxDirty = true;
               }}
             }} else if (ch === 'trades' && Array.isArray(msg.data)) {{
               for (var k = 0; k < msg.data.length; k++) {{
                 var tr = msg.data[k];
                 var tpx = Number(tr.px), tsz = Number(tr.sz), side = String(tr.side || '');
                 if (!isNaN(tpx) && !isNaN(tsz) && tpx > 0 && tsz > 0) {{
-                  if (latestPx !== null) prevTickPx = latestPx;
-                  latestPx = tpx;
+                  if (tpx !== latestPx) {{
+                    if (latestPx !== null) prevTickPx = latestPx;
+                    latestPx = tpx;
+                    pxDirty = true;
+                  }}
                   var usdVal = tpx * tsz;
                   liveCvdDelta += (side === 'buy' ? tsz : -tsz);
+                  cvdDirty = true;
                   if (usdVal >= WHALE_TH) {{
                     var kStr = '$' + Math.round(usdVal / 1000) + 'k';
                     whaleBanner = (side === 'buy' ? '<span style="color:#10b981;font-weight:900;">🐋 WHALE BUY ' + kStr + '</span>' : '<span style="color:#ef4444;font-weight:900;">🐋 WHALE SELL ' + kStr + '</span>');
                     whaleExpireTs = Date.now() + 12000;
                     fireCooldownedAlert('WHALE_' + side, side === 'buy' ? 1046 : 392, (side === 'buy' ? 'クジラ大口買い、' : 'クジラ大口売り、') + Math.round(usdVal / 1000) + '千ドル検知');
                   }}
-                  dirty = true;
                 }}
               }}
             }}
@@ -551,7 +620,7 @@ def _render_crypto_echarts(
         }};
         ws.onclose = function() {{
           if (wsMode === 'OKX') {{
-            setTimeout(connectOkxWS, 3000);
+            setTimeout(connectOkxWS, 3500);
           }}
         }};
       }}
@@ -576,82 +645,104 @@ def _render_crypto_echarts(
             var topic = String(msg.topic || '');
             if (topic.indexOf('tickers.') === 0 && msg.data && msg.data.lastPrice) {{
               var px = Number(msg.data.lastPrice);
-              if (!isNaN(px) && px > 0) {{
+              if (!isNaN(px) && px > 0 && px !== latestPx) {{
                 if (latestPx !== null) prevTickPx = latestPx;
                 latestPx = px;
-                dirty = true;
+                pxDirty = true;
               }}
             }} else if (topic.indexOf('publicTrade.') === 0 && Array.isArray(msg.data)) {{
               for (var k = 0; k < msg.data.length; k++) {{
                 var tr = msg.data[k];
                 var tpx = Number(tr.p), tsz = Number(tr.v), side = String(tr.S || '').toLowerCase();
                 if (!isNaN(tpx) && !isNaN(tsz) && tpx > 0 && tsz > 0) {{
-                  if (latestPx !== null) prevTickPx = latestPx;
-                  latestPx = tpx;
+                  if (tpx !== latestPx) {{
+                    if (latestPx !== null) prevTickPx = latestPx;
+                    latestPx = tpx;
+                    pxDirty = true;
+                  }}
                   var usdVal = tpx * tsz;
                   liveCvdDelta += (side === 'buy' ? tsz : -tsz);
+                  cvdDirty = true;
                   if (usdVal >= WHALE_TH) {{
                     var kStr = '$' + Math.round(usdVal / 1000) + 'k';
                     whaleBanner = (side === 'buy' ? '<span style="color:#10b981;font-weight:900;">🐋 WHALE BUY ' + kStr + '</span>' : '<span style="color:#ef4444;font-weight:900;">🐋 WHALE SELL ' + kStr + '</span>');
                     whaleExpireTs = Date.now() + 12000;
                     fireCooldownedAlert('WHALE_' + side, side === 'buy' ? 1046 : 392, (side === 'buy' ? 'クジラ大口買い、' : 'クジラ大口売り、') + Math.round(usdVal / 1000) + '千ドル検知');
                   }}
-                  dirty = true;
                 }}
               }}
             }}
           }} catch (e) {{}}
         }};
         ws.onclose = function() {{
-          setTimeout(connectBybitWS, 3500);
+          setTimeout(connectBybitWS, 4000);
         }};
       }}
 
-      setInterval(function() {{
-        if (!dirty || latestPx === null) return;
-        dirty = false;
-        checkPriceAlerts(latestPx);
-        var tCol = (prevTickPx !== null && latestPx > prevTickPx) ? '#10b981' : ((prevTickPx !== null && latestPx < prevTickPx) ? '#ef4444' : '#38bdf8');
-        var tArr = (prevTickPx !== null && latestPx > prevTickPx) ? '▲' : ((prevTickPx !== null && latestPx < prevTickPx) ? '▼' : '');
-        var badge = document.getElementById('ws-live-badge');
-        if (badge) badge.innerHTML = '<span style="color:#10b981;font-weight:800;">● ' + wsMode + '</span>&nbsp;<b style="color:' + tCol + ';">' + fmtPx(latestPx) + tArr + '</b>';
-        var hudEl = document.getElementById('hud-line');
-        if (hudEl && !isUserHovering) {{
-          var wSnip = (Date.now() < whaleExpireTs && whaleBanner) ? (' &nbsp;|&nbsp; ' + whaleBanner) : '';
-          hudEl.innerHTML = '<span style="color:#10b981;font-weight:800;">● LIVE</span> ' + SYM + ': <b style="color:' + tCol + ';">' + fmtPx(latestPx) + ' ' + tArr + '</b>' + wSnip + buildPosSnippet(latestPx);
-        }}
-        var curOpt = chart.getOption();
-        if (!curOpt || !Array.isArray(curOpt.series)) return;
-        var upd = [];
-        for (var i = 0; i < curOpt.series.length; i++) {{
-          var s = curOpt.series[i];
-          if (!IS_1M_MODE && s.name === '当日実測' && Array.isArray(s.data)) {{
-            for (var j = s.data.length - 1; j >= 0; j--) {{
-              if (s.data[j] !== null && s.data[j] !== undefined) {{ s.data[j] = latestPx; break; }}
-            }}
-            upd.push({{ id: s.id || '当日実測', name: '当日実測', data: s.data }});
-          }} else if (IS_1M_MODE && s.name === '1分足' && Array.isArray(s.data)) {{
-            var k = s.data.length - 11;
-            if (k >= 0 && Array.isArray(s.data[k]) && s.data[k][0] !== '-') {{
-              var bar = s.data[k];
-              bar[1] = latestPx;
-              if (!isNaN(Number(bar[2]))) bar[2] = Math.min(Number(bar[2]), latestPx);
-              if (!isNaN(Number(bar[3]))) bar[3] = Math.max(Number(bar[3]), latestPx);
-              upd.push({{ id: s.id || '1分足', name: '1分足', data: s.data }});
-            }}
-          }} else if (s.name === '疑似CVD' && Array.isArray(s.data)) {{
-            for (var cIdx = s.data.length - 1; cIdx >= 0; cIdx--) {{
-              if (s.data[cIdx] !== null && s.data[cIdx] !== undefined) {{
-                s.data[cIdx] = Number(s.data[cIdx]) + liveCvdDelta;
-                liveCvdDelta = 0.0;
-                break;
-              }}
-            }}
-            upd.push({{ id: s.id || '疑似CVD', name: '疑似CVD', data: s.data }});
+      // 500msスロットル + requestAnimationFrame（非表示タブ時は完全スキップ）
+      var rafScheduled = false;
+      function flushChartFrame() {{
+        rafScheduled = false;
+        if (document.hidden || (!pxDirty && !cvdDirty) || latestPx === null) return;
+        var doPx = pxDirty;
+        var doCvd = cvdDirty;
+        pxDirty = false;
+        cvdDirty = false;
+
+        if (doPx) {{
+          checkPriceAlerts(latestPx);
+          var tCol = (prevTickPx !== null && latestPx > prevTickPx) ? '#10b981' : ((prevTickPx !== null && latestPx < prevTickPx) ? '#ef4444' : '#38bdf8');
+          var tArr = (prevTickPx !== null && latestPx > prevTickPx) ? '▲' : ((prevTickPx !== null && latestPx < prevTickPx) ? '▼' : '');
+          var badge = document.getElementById('ws-live-badge');
+          if (badge) badge.innerHTML = '<span style="color:#10b981;font-weight:800;">● ' + wsMode + '</span>&nbsp;<b style="color:' + tCol + ';">' + fmtPx(latestPx) + tArr + '</b>';
+          var hudEl = document.getElementById('hud-line');
+          if (hudEl && !isUserHovering) {{
+            var wSnip = (Date.now() < whaleExpireTs && whaleBanner) ? (' &nbsp;|&nbsp; ' + whaleBanner) : '';
+            hudEl.innerHTML = '<span style="color:#10b981;font-weight:800;">● LIVE</span> ' + SYM + ': <b style="color:' + tCol + ';">' + fmtPx(latestPx) + ' ' + tArr + '</b>' + wSnip + buildPosSnippet(latestPx);
           }}
         }}
-        if (upd.length > 0) chart.setOption({{ series: upd }}, {{ notMerge: false, lazyUpdate: true }});
-      }}, 250);
+
+        var upd = [];
+        if (doPx && !IS_1M_MODE && Array.isArray(localActual)) {{
+          for (var j = localActual.length - 1; j >= 0; j--) {{
+            if (localActual[j] !== null && localActual[j] !== undefined) {{
+              localActual[j] = latestPx;
+              break;
+            }}
+          }}
+          upd.push({{ id: '当日実測', name: '当日実測', data: localActual }});
+        }} else if (doPx && IS_1M_MODE && Array.isArray(localOhlc)) {{
+          var k = localOhlc.length - 11;
+          if (k >= 0 && Array.isArray(localOhlc[k]) && localOhlc[k][0] !== '-') {{
+            var bar = localOhlc[k];
+            bar[1] = latestPx;
+            if (!isNaN(Number(bar[2]))) bar[2] = Math.min(Number(bar[2]), latestPx);
+            if (!isNaN(Number(bar[3]))) bar[3] = Math.max(Number(bar[3]), latestPx);
+            upd.push({{ id: '1分足', name: '1分足', data: localOhlc }});
+          }}
+        }}
+
+        if (doCvd && liveCvdDelta !== 0.0 && Array.isArray(localCvd)) {{
+          for (var cIdx = localCvd.length - 1; cIdx >= 0; cIdx--) {{
+            if (localCvd[cIdx] !== null && localCvd[cIdx] !== undefined) {{
+              localCvd[cIdx] = Number(localCvd[cIdx]) + liveCvdDelta;
+              liveCvdDelta = 0.0;
+              break;
+            }}
+          }}
+          upd.push({{ id: '疑似CVD', name: '疑似CVD', data: localCvd }});
+        }}
+
+        if (upd.length > 0) {{
+          chart.setOption({{ series: upd }}, {{ notMerge: false, lazyUpdate: true }});
+        }}
+      }}
+
+      setInterval(function() {{
+        if (document.hidden || (!pxDirty && !cvdDirty) || latestPx === null || rafScheduled) return;
+        rafScheduled = true;
+        requestAnimationFrame(flushChartFrame);
+      }}, 500);
 
       function applyLayout(isFS) {{
         var topH = 26;
@@ -701,8 +792,9 @@ def _render_crypto_echarts(
     </script></body></html>"""
     components.html(html_code, height=height + 2)
 
+
 # =========================================================================
-# 4. 1分足ズームデータ構築（超低価格丸め対応）
+# 4. 1分足ズームデータ構築
 # =========================================================================
 def _build_crypto_1m_zoom_payload(df_1m: pd.DataFrame) -> dict:
     if df_1m is None or df_1m.empty or len(df_1m) < 12:
@@ -780,71 +872,17 @@ def _build_crypto_1m_zoom_payload(df_1m: pd.DataFrame) -> dict:
     except Exception:
         return {"valid": False}
 
+
 # =========================================================================
-# 5. 暗号資産 24時間軌道エンジン（PEPE等超低価格有効数字丸め＋NOW以降予測曲線＋3分岐%）
+# 5. 暗号資産 24時間軌道エンジン（静的過去分布分離＋軽量ライブ更新対応）
 # =========================================================================
-def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame, df_15m: pd.DataFrame, btc_5m: pd.DataFrame, deriv: dict, news_items: list, active_lab: dict = None) -> dict:
+def _compute_slot_stats_from_hist(df_15m: pd.DataFrame, df_5m: pd.DataFrame, today_utc_str: str) -> dict:
+    """15分足/5分足からUTC時間帯別の平均・分位点・ボラ曲線を事前計算（5分キャッシュ用）"""
     base_slots = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 15, 30, 45)]
     ext_slots = ["+00:00", "+00:15", "+00:30", "+00:45", "+01:00", "+01:15"]
     slots = base_slots + ext_slots
     n_base = len(base_slots)
     n_slots = len(slots)
-    utc_now = now_utc()
-    today_utc_str = utc_now.strftime("%Y-%m-%d")
-
-    curr_px = float(df_5m["Close"].iloc[-1]) if (df_5m is not None and not df_5m.empty) else float(df_1d["Close"].iloc[-1])
-    prev_px = float(df_1d["Close"].iloc[-2]) if (df_1d is not None and len(df_1d) >= 2) else curr_px
-
-    actual_map, vwap_map, vwap_p1_map, vwap_m1_map, cvd_map, vol_map, dir_map = {}, {}, {}, {}, {}, {}, {}
-    asia_high, asia_low = None, None
-    src_today = df_5m if (df_5m is not None and not df_5m.empty) else df_15m
-    if src_today is not None and not src_today.empty:
-        tmp = src_today.copy()
-        tmp["_d"] = tmp.index.strftime("%Y-%m-%d")
-        tmp["_slot"] = tmp.index.floor("15min").strftime("%H:%M")
-        sub_td = tmp[tmp["_d"] == today_utc_str]
-        if not sub_td.empty:
-            prev_px = float(sub_td["Open"].iloc[0])
-            asia_sub = sub_td[sub_td.index.hour < 6]
-            if not asia_sub.empty:
-                asia_high = round_crypto_px(float(asia_sub["High"].max()))
-                asia_low = round_crypto_px(float(asia_sub["Low"].min()))
-
-            cpv, cpv2, cv, ccvd = 0.0, 0.0, 0.0, 0.0
-            for sl_k, grp in sub_td.groupby("_slot", sort=True):
-                if sl_k not in base_slots:
-                    continue
-                op_s = float(grp["Open"].iloc[0])
-                hi_s = float(grp["High"].max())
-                lo_s = float(grp["Low"].min())
-                cl_s = float(grp["Close"].iloc[-1])
-                vo_s = float(np.maximum(grp["Volume"].values.astype(float), 0.0).sum())
-                tp = (hi_s + lo_s + cl_s) / 3.0
-                cpv += tp * vo_s
-                cpv2 += (tp ** 2) * vo_s
-                cv += vo_s
-                vw = (cpv / cv) if cv > 0 else cl_s
-                sd_v = math.sqrt(max((cpv2 / cv) - (vw ** 2), 0.0)) if cv > 0 else 0.0
-                hls = hi_s - lo_s
-                clv = (((cl_s - lo_s) - (hi_s - cl_s)) / hls) if hls > 1e-12 else (1.0 if cl_s >= op_s else -1.0)
-                ccvd += clv * vo_s
-                actual_map[sl_k] = round_crypto_px(cl_s)
-                vwap_map[sl_k] = round_crypto_px(vw)
-                vwap_p1_map[sl_k] = round_crypto_px(vw + sd_v)
-                vwap_m1_map[sl_k] = round_crypto_px(max(vw - sd_v, cl_s * 0.5))
-                cvd_map[sl_k] = round(ccvd, 2)
-                vol_map[sl_k] = vo_s
-                dir_map[sl_k] = 1 if cl_s >= op_s else -1
-
-    actual_arr = [actual_map.get(sl) for sl in slots]
-    vwap_arr = [vwap_map.get(sl) for sl in slots]
-    vwap_p1_arr = [vwap_p1_map.get(sl) for sl in slots]
-    vwap_m1_arr = [vwap_m1_map.get(sl) for sl in slots]
-    cvd_arr = [cvd_map.get(sl) for sl in slots]
-    act_vols = [vol_map.get(sl) for sl in slots]
-    act_dirs = [dir_map.get(sl, 1) for sl in slots]
-    has_actual = bool(actual_map)
-    last_act_idx = max([i for i, v in enumerate(actual_arr) if v is not None], default=-1)
 
     slot_means = np.zeros(n_slots)
     slot_stds = np.full(n_slots, 0.010)
@@ -904,6 +942,102 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
             slot_q75[k_ext] = slot_q75[n_base - 1] * (1.0 + step_ext)
             slot_q90[k_ext] = slot_q90[n_base - 1] * (1.0 + step_ext)
 
+    return {
+        "slots": slots,
+        "base_slots": base_slots,
+        "n_base": n_base,
+        "n_slots": n_slots,
+        "slot_means": slot_means,
+        "slot_stds": slot_stds,
+        "slot_q10": slot_q10,
+        "slot_q25": slot_q25,
+        "slot_q75": slot_q75,
+        "slot_q90": slot_q90,
+        "slot_vols": slot_vols,
+    }
+
+
+def _build_crypto_trajectory(
+    sym: str,
+    df_1d: pd.DataFrame,
+    df_5m: pd.DataFrame,
+    df_15m: pd.DataFrame,
+    btc_5m: pd.DataFrame,
+    deriv: dict,
+    news_items: list,
+    active_lab: dict = None,
+    precomputed_stats: dict = None,
+) -> dict:
+    utc_now = now_utc()
+    today_utc_str = utc_now.strftime("%Y-%m-%d")
+    st_pack = precomputed_stats if isinstance(precomputed_stats, dict) else _compute_slot_stats_from_hist(df_15m, df_5m, today_utc_str)
+
+    slots = st_pack["slots"]
+    base_slots = st_pack["base_slots"]
+    n_base = st_pack["n_base"]
+    n_slots = st_pack["n_slots"]
+    slot_means = st_pack["slot_means"]
+    slot_stds = st_pack["slot_stds"]
+    slot_q10 = st_pack["slot_q10"]
+    slot_q25 = st_pack["slot_q25"]
+    slot_q75 = st_pack["slot_q75"]
+    slot_q90 = st_pack["slot_q90"]
+    slot_vols = st_pack["slot_vols"]
+
+    curr_px = float(df_5m["Close"].iloc[-1]) if (df_5m is not None and not df_5m.empty) else float(df_1d["Close"].iloc[-1])
+    prev_px = float(df_1d["Close"].iloc[-2]) if (df_1d is not None and len(df_1d) >= 2) else curr_px
+
+    actual_map, vwap_map, vwap_p1_map, vwap_m1_map, cvd_map, vol_map, dir_map = {}, {}, {}, {}, {}, {}, {}
+    asia_high, asia_low = None, None
+    src_today = df_5m if (df_5m is not None and not df_5m.empty) else df_15m
+    if src_today is not None and not src_today.empty:
+        tmp = src_today.copy()
+        tmp["_d"] = tmp.index.strftime("%Y-%m-%d")
+        tmp["_slot"] = tmp.index.floor("15min").strftime("%H:%M")
+        sub_td = tmp[tmp["_d"] == today_utc_str]
+        if not sub_td.empty:
+            prev_px = float(sub_td["Open"].iloc[0])
+            asia_sub = sub_td[sub_td.index.hour < 6]
+            if not asia_sub.empty:
+                asia_high = round_crypto_px(float(asia_sub["High"].max()))
+                asia_low = round_crypto_px(float(asia_sub["Low"].min()))
+
+            cpv, cpv2, cv, ccvd = 0.0, 0.0, 0.0, 0.0
+            for sl_k, grp in sub_td.groupby("_slot", sort=True):
+                if sl_k not in base_slots:
+                    continue
+                op_s = float(grp["Open"].iloc[0])
+                hi_s = float(grp["High"].max())
+                lo_s = float(grp["Low"].min())
+                cl_s = float(grp["Close"].iloc[-1])
+                vo_s = float(np.maximum(grp["Volume"].values.astype(float), 0.0).sum())
+                tp = (hi_s + lo_s + cl_s) / 3.0
+                cpv += tp * vo_s
+                cpv2 += (tp ** 2) * vo_s
+                cv += vo_s
+                vw = (cpv / cv) if cv > 0 else cl_s
+                sd_v = math.sqrt(max((cpv2 / cv) - (vw ** 2), 0.0)) if cv > 0 else 0.0
+                hls = hi_s - lo_s
+                clv = (((cl_s - lo_s) - (hi_s - cl_s)) / hls) if hls > 1e-12 else (1.0 if cl_s >= op_s else -1.0)
+                ccvd += clv * vo_s
+                actual_map[sl_k] = round_crypto_px(cl_s)
+                vwap_map[sl_k] = round_crypto_px(vw)
+                vwap_p1_map[sl_k] = round_crypto_px(vw + sd_v)
+                vwap_m1_map[sl_k] = round_crypto_px(max(vw - sd_v, cl_s * 0.5))
+                cvd_map[sl_k] = round(ccvd, 2)
+                vol_map[sl_k] = vo_s
+                dir_map[sl_k] = 1 if cl_s >= op_s else -1
+
+    actual_arr = [actual_map.get(sl) for sl in slots]
+    vwap_arr = [vwap_map.get(sl) for sl in slots]
+    vwap_p1_arr = [vwap_p1_map.get(sl) for sl in slots]
+    vwap_m1_arr = [vwap_m1_map.get(sl) for sl in slots]
+    cvd_arr = [cvd_map.get(sl) for sl in slots]
+    act_vols = [vol_map.get(sl) for sl in slots]
+    act_dirs = [dir_map.get(sl, 1) for sl in slots]
+    has_actual = bool(actual_map)
+    last_act_idx = max([i for i, v in enumerate(actual_arr) if v is not None], default=-1)
+
     pos_n = sum(1 for n in news_items if n.get("sent") == "POS")
     neg_n = sum(1 for n in news_items if n.get("sent") == "NEG")
     news_bias = float(np.clip((pos_n - neg_n) * 0.003, -0.015, 0.015))
@@ -954,7 +1088,6 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
         ledger[sym] = sym_hist
         db_set(CRYPTO_LEDGER_KEY, ledger)
 
-    # NOW以降のライブ修正軌道（分位点ファン含む）
     live_p50, live_p85, live_p15, live_bdiff, live_p32, live_bdiff_in = ([None] * n_slots for _ in range(6))
     mom_1h = 0.0
     if has_actual and last_act_idx >= 0:
@@ -985,7 +1118,6 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
     else:
         live_p50, live_p85, live_p15, live_bdiff, live_p32, live_bdiff_in = locked_p50, locked_p85, locked_p15, locked_bdiff, locked_p32, locked_bdiff_in
 
-    # NOWを起点とした短期90分（6スロット）3分岐点線軌道
     up_path, flat_path, down_path = [None] * n_slots, [None] * n_slots, [None] * n_slots
     p_up, p_flat, p_down = 34, 33, 33
     if has_actual and last_act_idx >= 0:
@@ -1011,7 +1143,6 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
                 flat_path[idx] = round_crypto_px(apx + (cur_vw - apx) * 0.35 * (k / horizon))
                 down_path[idx] = round_crypto_px(max(apx * (1.0 - step_s * math.sqrt(k) * 1.25), apx * 0.5))
 
-    # 清算マグネット帯（Liquidation Magnet Zone）
     liq_zones = []
     if src_today is not None and not src_today.empty:
         recent_bars = src_today.tail(96)
@@ -1028,6 +1159,8 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
     est_close_px = float(live_p50[valid_live_idx[-1]]) if valid_live_idx else float(locked_p50[n_base - 1])
     est_close_chg = round((est_close_px - prev_px) / max(prev_px, 1e-12) * 100.0, 2)
 
+    start_mc_idx = max(last_act_idx, 0)
+    rem_stds_list = [float(x) for x in slot_stds[start_mc_idx:n_base]]
     rem_frac = max(1.0 - (last_act_idx / max(n_base - 1, 1)), 0.05) if last_act_idx >= 0 else 1.0
     rem_sigma_pct = max(float(np.mean(slot_stds[:n_base])) * math.sqrt(rem_frac) * 1.35, 0.006)
     rem_drift_pct = (est_close_px - curr_px) / max(curr_px, 1e-12)
@@ -1089,6 +1222,7 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
         "short_3way": {"p_up": p_up, "p_flat": p_flat, "p_down": p_down, "up_path": up_path, "flat_path": flat_path, "down_path": down_path},
         "rem_sigma_pct": rem_sigma_pct,
         "rem_drift_pct": rem_drift_pct,
+        "rem_stds_list": rem_stds_list,
         "rem_frac_now": rem_frac,
         "btc_beta": btc_beta,
         "btc_corr": btc_corr,
@@ -1098,8 +1232,9 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
         "liq_zones": liq_zones,
     }
 
+
 # =========================================================================
-# 6. サブタブ用高度分析（曜日ヒートマップ・28分割VP・BBWスクイーズ・AI投資メモ）
+# 6. サブタブ用高度分析（曜日ヒートマップ・28分割VP・AI投資メモ）
 # =========================================================================
 def _compute_crypto_dow_heatmap(df_15m: pd.DataFrame) -> dict:
     if df_15m is None or df_15m.empty or len(df_15m) < 40:
@@ -1135,6 +1270,7 @@ def _compute_crypto_dow_heatmap(df_15m: pd.DataFrame) -> dict:
     except Exception:
         return {"valid": False}
 
+
 def _compute_crypto_hires_vp28(df_1d: pd.DataFrame, curr_px: float) -> dict:
     if df_1d is None or len(df_1d) < 20:
         return {"valid": False}
@@ -1165,16 +1301,22 @@ def _compute_crypto_hires_vp28(df_1d: pd.DataFrame, curr_px: float) -> dict:
     except Exception:
         return {"valid": False}
 
+
 @st.cache_data(ttl=900, show_spinner=False)
-def _generate_crypto_memo_cached(sym: str, corp_name: str, px_s: str, close_s: str, dip_t: str, peak_t: str, bull_trig: str, bull_tgt: str, bear_trig: str, style: str, deriv_lbl: str, nonce: int = 0) -> tuple:
+def _generate_crypto_memo_cached(
+    sym: str, corp_name: str, px_s: str, close_s: str, dip_t: str, peak_t: str,
+    bull_trig: str, bull_tgt: str, bear_trig: str, style: str,
+    deriv_lbl: str, oi_quad: str, ob_lbl: str, btc_reg: str, nonce: int = 0
+) -> tuple:
     api_k = load_gemini_cfg().get("api_key", "")
     if api_k:
         prompt = (
             f"あなたは暗号資産のクオンツアナリストです。以下の実測データに基づき「{style}」の現物買い（SPOT LONG）戦略メモを日本語で簡潔に出力してください。\n"
             f"銘柄: {corp_name} ({sym}/USDT) / 現在値: {px_s} / UTC着地予測: {close_s}\n"
+            f"BTC地合い: {btc_reg}\n"
             f"押し目候補: {dip_t} / 高値想定: {peak_t} / 突破トリガー: {bull_trig} → 目標 {bull_tgt} / 撤退ライン: {bear_trig}\n"
-            f"先物需給(FR/OI): {deriv_lbl}\n"
-            "【攻め】【守り】【警戒】の3行If-Thenルールと、強気・弱気シナリオを350文字以内で出力してください。"
+            f"先物需給(FR/OI): {deriv_lbl} / OI4象限: {oi_quad} / 実板状況: {ob_lbl}\n"
+            "【攻め】【守り】【警戒】の3行If-Thenルールと、強気・弱気シナリオを380文字以内で出力してください。"
         )
         res, mod = call_real_llm_api("暗号資産の現物トレード戦略を論理的に分析してください。", prompt, expect_json=False)
         if res:
@@ -1182,13 +1324,14 @@ def _generate_crypto_memo_cached(sym: str, corp_name: str, px_s: str, close_s: s
     fallback = (
         f"🎯 If-Then 執行プレイブック（{style}・現物LONG専念）\n"
         f"・【攻め】IF {dip_t} 前後の押し目反発、または {bull_trig} 上抜け定着 → THEN 現物買いエントリーし {bull_tgt} を目標\n"
-        f"・【守り】IF {bear_trig} 割れ（50xロング清算狩り帯下抜け） → THEN 機械的に逆指値撤退し資本を保全\n"
-        f"・【警戒】IF {deriv_lbl} → THEN レバレッジ勢の清算連鎖によるヒゲに注意し2回分割指値で待機"
+        f"・【守り】IF {bear_trig} 割れ（50xロング清算狩り帯・買い壁下抜け） → THEN 機械的に逆指値撤退し資本を保全\n"
+        f"・【警戒】IF {btc_reg} / {oi_quad} / {ob_lbl} → THEN レバレッジ清算連鎖によるヒゲに注意し2回分割指値で待機"
     )
     return fallback, "⚙️ クオンツ自動生成プレイブック（API未接続時フォールバック）"
 
+
 # =========================================================================
-# 7. メイン描画関数（CRYPTO DEEP DIVE v3.0 4タブ完全版）
+# 7. メイン描画関数（CRYPTO DEEP DIVE v4.0 静的キャッシュ分離＋軽量パッチ版）
 # =========================================================================
 def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "デイトレード"):
     _inject_crypto_dd_css()
@@ -1198,18 +1341,18 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
     h1, h2, h3 = st.columns([2.25, 0.85, 0.90])
     h1.markdown(
         '<div class="dd-cmd-header">'
-        '<div class="dd-cmd-title">CRYPTO DEEP DIVE<span>v3.0</span></div>'
-        '<div class="dd-cmd-sub">OKX/Bybit二重WS・超低価格有効数字対応・3分岐%・清算マグネット</div>'
+        '<div class="dd-cmd-title">CRYPTO DEEP DIVE<span>v4.0</span></div>'
+        '<div class="dd-cmd-sub">軽量WS・実板壁(Orderbook)・OI4象限・非定常MC・2段階DCA</div>'
         '</div>',
         unsafe_allow_html=True
     )
     with h2:
         with (st.popover("操作ガイド", use_container_width=True) if hasattr(st, "popover") else st.expander("操作ガイド")):
             st.markdown(
-                '<div class="dd-guide-box"><b>CRYPTO DEEP DIVE v3.0 操作ガイド</b><br>'
-                '1. <b>超低価格コイン完全対応:</b> PEPEやSHIB等の極小単価でも有効数字6〜8桁で予測曲線・3分岐%・清算帯を精密描画します。<br>'
-                '2. <b>OKX/Bybit二重公開WS:</b> チャート右上のWSバッジが緑点灯すると、成行約定からリアルCVDを加算しクジラ約定（$50k超）をフラッシュ通知します。<br>'
-                '3. <b>現物2段階DCA買いナビ:</b> 「執行」タブで1回目（VWAP付近）と2回目（清算狩り帯付近）の分割指値プランを提示します。</div>',
+                '<div class="dd-guide-box"><b>CRYPTO DEEP DIVE v4.0 操作ガイド</b><br>'
+                '1. <b>実板オーダーブック壁連携:</b> OKX/Bybitの板厚（±1%/±2%偏り）と最強買い壁・売り壁を自動抽出し、TP/SLへ反映します。<br>'
+                '2. <b>OI×価格 4象限需給:</b> 未決済建玉(OI)の増減と価格方向を組み合わせ、新規資金流入かショートカバーかを判定します。<br>'
+                '3. <b>2段階DCA加重平均シミュレーター:</b> 「執行」タブで1回目（VWAP/買い壁）＋2回目（清算狩り帯）の両約定時平均単価と実効RRを自動計算します。</div>',
                 unsafe_allow_html=True
             )
     if h3.button("LABへ戻る", key="cdd_back_btn", use_container_width=True, type="secondary"):
@@ -1230,46 +1373,93 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
     shared_entry = load_symbol_intel(sym)
     active_lab = shared_entry.get("lab_full") if isinstance(shared_entry.get("lab_full"), dict) else None
 
+    # 銘柄切替時のみフラグメント実行カウンタを初期化（毎リランでのリセットバグを解消）
     frag_run_key = f"cdd_frag_runs_{sym}"
-    st.session_state[frag_run_key] = 0
+    if frag_run_key not in st.session_state:
+        st.session_state[frag_run_key] = 0
 
-    def _compute_snap() -> dict:
-        with ThreadPoolExecutor(max_workers=7) as ex:
-            f_5m = ex.submit(fetch_crypto_5m_cached, sym, 350)
-            f_15m = ex.submit(fetch_crypto_15m_cached, sym, 650)
-            f_1m = ex.submit(fetch_crypto_1m_cached, sym, 120)
-            f_1d = ex.submit(fetch_crypto_1d_cached, sym, 250)
-            f_btc = ex.submit(fetch_crypto_5m_cached, "BTC", 200) if sym != "BTC" else None
+    # 静的データバンドル（1d, 15m, slot_stats, news, VP28, HM）を5分間セッションに保持し15秒パッチ負荷を激減
+    static_cache_key = f"cdd_static_bundle_{sym}"
+    static_bundle = st.session_state.get(static_cache_key)
+    now_ts = time.time()
+    if not isinstance(static_bundle, dict) or (now_ts - float(static_bundle.get("ts", 0))) > 300.0:
+        with ThreadPoolExecutor(max_workers=4) as ex_s:
+            f_1d = ex_s.submit(fetch_crypto_1d_cached, sym, 250)
+            f_15m = ex_s.submit(fetch_crypto_15m_cached, sym, 600)
+            f_news = ex_s.submit(fetch_crypto_news_feed, sym)
+            df_1d_s = f_1d.result()
+            df_15m_s = f_15m.result()
+            news_s = f_news.result()
+        slot_stats_s = _compute_slot_stats_from_hist(df_15m_s, None, now_utc().strftime("%Y-%m-%d"))
+        hm_s = _compute_crypto_dow_heatmap(df_15m_s)
+        static_bundle = {
+            "ts": now_ts,
+            "df_1d": df_1d_s,
+            "df_15m": df_15m_s,
+            "news_items": news_s,
+            "slot_stats": slot_stats_s,
+            "hm": hm_s,
+        }
+        st.session_state[static_cache_key] = static_bundle
+
+    def _compute_fast_snap(include_heavy_extras: bool = True) -> dict:
+        df_1d = static_bundle["df_1d"]
+        df_15m = static_bundle["df_15m"]
+        news_items = static_bundle["news_items"]
+        slot_stats = static_bundle["slot_stats"]
+
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            f_5m = ex.submit(fetch_crypto_5m_cached, sym, 300)
+            f_1m = ex.submit(fetch_crypto_1m_cached, sym, 110)
+            f_btc = ex.submit(fetch_crypto_5m_cached, "BTC", 180) if sym != "BTC" else None
             f_drv = ex.submit(fetch_crypto_derivatives_metrics, sym)
-            f_news = ex.submit(fetch_crypto_news_feed, sym)
+            f_ob = ex.submit(fetch_orderbook_depth, sym, 40)
             df_5m = f_5m.result()
-            df_15m = f_15m.result()
             df_1m = f_1m.result()
-            df_1d = f_1d.result()
             btc_5m = f_btc.result() if f_btc else df_5m
             deriv = f_drv.result()
-            news_items = f_news.result()
+            ob = f_ob.result()
 
         if df_1d is None or df_1d.empty:
             return {"valid": False}
 
-        traj = _build_crypto_trajectory(sym, df_1d, df_5m, df_15m, btc_5m, deriv, news_items, active_lab)
+        data_src = df_5m.attrs.get("source", "OKX") if (df_5m is not None and not df_5m.empty) else "YF"
+        fetched_at = df_5m.attrs.get("fetched_at", now_jst().strftime("%H:%M:%S")) if (df_5m is not None and not df_5m.empty) else now_jst().strftime("%H:%M:%S")
+
+        btc_reg = evaluate_btc_market_regime(btc_5m)
+        traj = _build_crypto_trajectory(sym, df_1d, df_5m, df_15m, btc_5m, deriv, news_items, active_lab, precomputed_stats=slot_stats)
         z1_pay = _build_crypto_1m_zoom_payload(df_1m)
         curr_px = float(traj["curr_px"])
         prev_px = float(traj["prev_px"])
         chg_pct = (curr_px - prev_px) / max(prev_px, 1e-12) * 100.0
+
+        p_4h_chg = 0.0
+        if df_5m is not None and len(df_5m) >= 49:
+            c_arr = df_5m["Close"].values.astype(float)
+            p_4h_chg = (c_arr[-1] - c_arr[-49]) / max(c_arr[-49], 1e-12) * 100.0
+        oi_quad = fetch_crypto_oi_quadrant(sym, p_4h_chg) if include_heavy_extras else {"valid": False, "quadrant": "-", "signal": "-", "color": "#94a3b8"}
 
         l_tp = float(active_lab.get("raw_tp", 0.0) or 0.0) if active_lab else 0.0
         l_sl = float(active_lab.get("raw_sl", 0.0) or 0.0) if active_lab else 0.0
         l_ent = float(active_lab.get("raw_vwap", curr_px) or curr_px) if active_lab else traj["dip_px"]
         tp_ref = round_crypto_px(l_tp if l_tp > curr_px * 1.002 else traj["bull_target"])
         sl_ref = round_crypto_px(l_sl if 0 < l_sl < curr_px * 0.998 else traj["bear_trig"])
+
+        # 実板壁（Orderbook Wall）連動のTP/SL自動最適化
+        if ob.get("valid"):
+            r_wall = float(ob.get("resist_wall_px", 0.0))
+            s_wall = float(ob.get("support_wall_px", 0.0))
+            if curr_px < r_wall < tp_ref and r_wall > curr_px * 1.006:
+                tp_ref = round_crypto_px(r_wall * 0.997)
+            if 0 < s_wall < curr_px and abs(s_wall - sl_ref) / max(curr_px, 1e-12) <= 0.015:
+                sl_ref = round_crypto_px(s_wall * 0.995)
+
         ent_ref = round_crypto_px(min(curr_px, max(l_ent, sl_ref * 1.005)))
         half_r_ref = round_crypto_px(ent_ref + max(ent_ref - sl_ref, curr_px * 0.004))
 
-        mc_res = _run_vectorized_mc_crypto(
+        mc_res = _run_nonstationary_mc_crypto(
             curr_px, tp_ref, sl_ref, traj["bull_trig"], traj["bear_trig"],
-            traj["rem_sigma_pct"], traj["rem_drift_pct"], n_steps=36, n_paths=500
+            traj["rem_stds_list"], traj["rem_drift_pct"], n_paths=500
         )
 
         risk_u = max(curr_px - sl_ref, curr_px * 0.003)
@@ -1279,7 +1469,9 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
         tb_fpt = float(mc_res["tb_tp_prob"])
         edge_pct = round(tb_fpt - be_wr, 1)
 
-        if rr_val < 0.8 or edge_pct <= -10.0:
+        if sym != "BTC" and btc_reg["regime"] == "CRASH_GUARD":
+            ev_st, ev_col = "BTC急落警報（新規買い見送り推奨）", "#ef4444"
+        elif rr_val < 0.8 or edge_pct <= -10.0:
             ev_st, ev_col = "飛びつき禁止（押し目待機）", "#ef4444"
         elif rr_val >= 1.4 and edge_pct >= 0.0:
             ev_st, ev_col = "絶好の期待値ゾーン（現物買い優位）", "#10b981"
@@ -1288,9 +1480,14 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
 
         return {
             "valid": True,
+            "data_src": data_src,
+            "fetched_at": fetched_at,
             "df_1d": df_1d,
             "df_15m": df_15m,
             "deriv": deriv,
+            "ob": ob,
+            "oi_quad": oi_quad,
+            "btc_reg": btc_reg,
             "news_items": news_items,
             "traj": traj,
             "z1_pay": z1_pay,
@@ -1304,7 +1501,7 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
             "ev": {"status": ev_st, "color": ev_col, "rr": rr_val, "be_wr": be_wr, "tb_fpt": tb_fpt, "edge_pct": edge_pct},
         }
 
-    snap = _compute_snap()
+    snap = _compute_fast_snap(include_heavy_extras=True)
     if not snap.get("valid"):
         st.error(f"❌ シンボル `{sym}` の市場データを取得できませんでした。")
         return
@@ -1312,17 +1509,17 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
     traj = snap["traj"]
     z1_pay = snap["z1_pay"]
     deriv = snap["deriv"]
+    ob = snap["ob"]
+    oi_quad = snap["oi_quad"]
+    btc_reg = snap["btc_reg"]
     curr_px = snap["curr_px"]
     chg_pct = snap["chg_pct"]
     evp = snap["ev"]
     mc_res = snap["mc_res"]
     news_items = snap["news_items"]
 
-    _render_live_clock(sync_interval=15, active=auto_sync)
-    st.markdown(
-        f'<div class="dd-ws-badge"><span>● <b>OKX/Bybit 二重公開WS直結</b> ({sym}-USDT / リアル約定CVD＆クジラ監視)</span>'
-        f'<span style="color:#94a3b8;font-size:8.8px;">USD/JPY: ¥{usdjpy:.2f} ({usdjpy_diff:+.2f}%)</span></div>',
-        unsafe_allow_html=True
+    _render_unified_status_bar(
+        sym, usdjpy, usdjpy_diff, snap["data_src"], snap["fetched_at"], sync_interval=15, active=auto_sync
     )
 
     fng_col = "#10b981" if fng["value"] >= 55 else ("#ef4444" if fng["value"] <= 35 else "#fde047")
@@ -1332,16 +1529,20 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
         fr_v = deriv["funding_rate_pct"]
         oi_m = deriv["oi_usd"] / 1_000_000.0
         fr_chip = (
-            f'<div class="dd-macro-chip"><span style="color:#64748b;">FundingRate</span><span style="color:{deriv["edge_color"]};font-weight:800;">{fr_v:+.4f}%</span></div>'
+            f'<div class="dd-macro-chip"><span style="color:#64748b;">FR(年率)</span><span style="color:{deriv["edge_color"]};font-weight:800;">{fr_v:+.4f}%({deriv.get("fr_apr_pct",0):+.0f}%)</span></div>'
             f'<div class="dd-macro-chip"><span style="color:#64748b;">OI建玉</span><span style="color:#c084fc;font-weight:800;">${oi_m:,.1f}M</span></div>'
         )
+    ob_chip = ""
+    if ob.get("valid"):
+        ob_chip = f'<div class="dd-macro-chip"><span style="color:#64748b;">板偏り(±2%)</span><span style="color:{ob["bias_color"]};font-weight:800;">Bid {ob["imb_2pct"]:.0f}%</span></div>'
 
     st.markdown(
         f'<div class="dd-macro-strip">'
+        f'<div class="dd-macro-chip"><span style="color:{btc_reg["color"]};font-weight:800;">{html.escape(btc_reg["badge"])}</span></div>'
         f'{fr_chip}'
-        f'<div class="dd-macro-chip"><span style="color:#64748b;">Fear&Greed</span><span style="color:{fng_col};font-weight:800;">{fng["value"]} ({html.escape(fng["label"])})</span></div>'
-        f'<div class="dd-macro-chip"><span style="color:#64748b;">対BTC相関/β</span><span style="color:#38bdf8;font-weight:800;">r={traj["btc_corr"]} / β={traj["btc_beta"]}</span></div>'
-        f'<div class="dd-macro-chip"><span style="color:#64748b;">対BTC出遅れ差</span><span style="color:{btc_col};font-weight:800;">{traj["btc_lag_pct"]:+.2f}%</span></div>'
+        f'{ob_chip}'
+        f'<div class="dd-macro-chip"><span style="color:#64748b;">F&G</span><span style="color:{fng_col};font-weight:800;">{fng["value"]} ({html.escape(fng["label"])})</span></div>'
+        f'<div class="dd-macro-chip"><span style="color:#64748b;">対BTC β/出遅れ</span><span style="color:{btc_col};font-weight:800;">β={traj["btc_beta"]} ({traj["btc_lag_pct"]:+.2f}%)</span></div>'
         f'</div>',
         unsafe_allow_html=True
     )
@@ -1373,12 +1574,12 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
         f'<div><div class="dd-metric-lbl">UTC日足着地予測</div><div class="dd-metric-val" id="cdd-live-close" style="color:{aura_col};">{fmt_usdt(traj["est_close_px"])} ({traj["est_close_chg"]:+.2f}%)</div></div>'
         f'<div><div class="dd-metric-lbl">押し目候補(UTC)</div><div class="dd-metric-val" style="color:#38bdf8;">{traj["dip_time"]} ({fmt_usdt(traj["dip_px"])})</div></div>'
         f'<div><div class="dd-metric-lbl">高値想定(UTC)</div><div class="dd-metric-val" style="color:#fde047;">{traj["peak_time"]} ({fmt_usdt(traj["peak_px"])})</div></div>'
-        f'<div><div class="dd-metric-lbl">二壁FPT勝率</div><div class="dd-metric-val" style="color:{evp["color"]};">{evp["tb_fpt"]:.1f}%</div></div>'
+        f'<div><div class="dd-metric-lbl">非定常FPT勝率</div><div class="dd-metric-val" style="color:{evp["color"]};">{evp["tb_fpt"]:.1f}%</div></div>'
         f'</div></div>',
         unsafe_allow_html=True
     )
 
-    tab1, tab2, tab3, tab4 = st.tabs(["24h 1日軌道", "対BTC β・曜日", "先物需給・28分割VP", "AI投資メモ・ニュース"])
+    tab1, tab2, tab3, tab4 = st.tabs(["24h 1日軌道", "対BTC β・曜日", "実板壁・OI4象限・VP", "AI投資メモ・ニュース"])
 
     with tab1:
         st.markdown('<div class="dd-dock-wrap"><div class="dd-dock-head"><span>CRYPTO COMMAND DOCK (現物LONG専念)</span><span>4 MODES</span></div><div class="dd-dock-nav">', unsafe_allow_html=True)
@@ -1386,17 +1587,21 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
         st.markdown('</div>', unsafe_allow_html=True)
 
         ent_ref, half_r_ref, tp_ref, sl_ref = snap["ent_ref"], snap["half_r_ref"], snap["tp_ref"], snap["sl_ref"]
-        dca2_px = round_crypto_px(traj["bear_trig"])
+        dca2_px = round_crypto_px(ob["support_wall_px"] if (ob.get("valid") and sl_ref < ob.get("support_wall_px", 0) < ent_ref) else traj["bear_trig"])
+        avg_dca_px = round_crypto_px((ent_ref + dca2_px) * 0.5)
+        dca_risk_u = max(avg_dca_px - sl_ref, avg_dca_px * 0.003)
+        dca_rew_u = max(tp_ref - avg_dca_px, 0.0)
+        dca_rr = round(dca_rew_u / dca_risk_u, 2)
         pos_ctx = {"active": False}
 
         if sel_dock == "執行":
             st.markdown(
                 f'<div class="dd-fusion-cmd-card">'
-                f'<div style="display:flex;justify-content:space-between;align-items:center;">'
-                f'<span style="font-size:10.5px;font-weight:900;color:#7dd3fc;">現物買い（SPOT LONG）2段階DCA＆OCOチケット</span>'
-                f'<span style="font-size:9.5px;color:#fde047;">1回目50% / 2回目清算帯50%</span></div>'
+                f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px;">'
+                f'<span style="font-size:10.5px;font-weight:900;color:#7dd3fc;">現物買い（SPOT LONG）2段階DCA＆実板連動OCO</span>'
+                f'<span style="font-size:9.5px;color:#fde047;">2回平均単価: <b>{fmt_usdt(avg_dca_px)}</b> (実効RR 1:{dca_rr:.2f})</span></div>'
                 f'<div class="dd-fusion-grid">'
-                f'<div class="dd-fusion-cell"><div class="dd-metric-lbl">① 1回目押し目(50%)</div><div style="font-family:JetBrains Mono,monospace;font-size:10.2px;font-weight:800;color:#38bdf8;">{fmt_usdt(ent_ref)}<br><span style="font-size:8.8px;color:#94a3b8;">2回目:{fmt_usdt(dca2_px)}</span></div></div>'
+                f'<div class="dd-fusion-cell"><div class="dd-metric-lbl">① 1回目指値(50%)</div><div style="font-family:JetBrains Mono,monospace;font-size:10.2px;font-weight:800;color:#38bdf8;">{fmt_usdt(ent_ref)}<br><span style="font-size:8.8px;color:#94a3b8;">2回目:{fmt_usdt(dca2_px)}</span></div></div>'
                 f'<div class="dd-fusion-cell"><div class="dd-metric-lbl">② +1.0R 半分利確</div><div style="font-family:JetBrains Mono,monospace;font-size:10.2px;font-weight:800;color:#fde047;">{fmt_usdt(half_r_ref)}<br><span style="font-size:8.8px;color:#94a3b8;">{fmt_jpy(half_r_ref, usdjpy)}</span></div></div>'
                 f'<div class="dd-fusion-cell"><div class="dd-metric-lbl">③ 最終利確 TP</div><div style="font-family:JetBrains Mono,monospace;font-size:10.2px;font-weight:800;color:#10b981;">{fmt_usdt(tp_ref)}<br><span style="font-size:8.8px;color:#94a3b8;">{fmt_jpy(tp_ref, usdjpy)}</span></div></div>'
                 f'<div class="dd-fusion-cell"><div class="dd-metric-lbl">④ 厳格逆指値 SL</div><div style="font-family:JetBrains Mono,monospace;font-size:10.2px;font-weight:800;color:#ef4444;">{fmt_usdt(sl_ref)}<br><span style="font-size:8.8px;color:#94a3b8;">{fmt_jpy(sl_ref, usdjpy)}</span></div></div>'
@@ -1404,62 +1609,92 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
                 unsafe_allow_html=True
             )
             _render_copy_toolbar([
-                {"label": "1回目Entry", "val": str(ent_ref), "disp": fmt_usdt(ent_ref), "color": "#38bdf8"},
+                {"label": "1回目", "val": str(ent_ref), "disp": fmt_usdt(ent_ref), "color": "#38bdf8"},
+                {"label": "2回目", "val": str(dca2_px), "disp": fmt_usdt(dca2_px), "color": "#7dd3fc"},
                 {"label": "+1.0R", "val": str(half_r_ref), "disp": fmt_usdt(half_r_ref), "color": "#fde047"},
                 {"label": "TP", "val": str(tp_ref), "disp": fmt_usdt(tp_ref), "color": "#10b981"},
                 {"label": "SL", "val": str(sl_ref), "disp": fmt_usdt(sl_ref), "color": "#ef4444"},
             ], height=32)
 
+            st.markdown(
+                f'<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin-bottom:5px;">'
+                f'<a class="dd-ext-link" href="https://www.tradingview.com/chart/?symbol=OKX%3A{sym}USDT" target="_blank">📈 TradingView</a>'
+                f'<a class="dd-ext-link" href="https://www.okx.com/trade-spot/{sym.lower()}-usdt" target="_blank">⚡ OKX 現物板</a>'
+                f'<a class="dd-ext-link" href="https://www.bybit.com/trade/spot/{sym}/USDT" target="_blank">🔶 Bybit 現物板</a>'
+                f'</div>',
+                unsafe_allow_html=True
+            )
+
             ed_sgn = "+" if evp["edge_pct"] >= 0 else ""
             st.markdown(
                 f'<div class="dd-ev-pulse" style="border-left-color:{evp["color"]};">'
                 f'<div style="display:flex;justify-content:space-between;align-items:center;">'
-                f'<span style="font-size:9.8px;font-weight:900;color:#cbd5e1;">EV PULSE // 500本モンテカルロ物理確率</span>'
+                f'<span style="font-size:9.8px;font-weight:900;color:#cbd5e1;">EV PULSE // 非定常ボラ・ファットテールMC</span>'
                 f'<span style="font-family:JetBrains Mono,monospace;font-size:9.8px;font-weight:800;color:{evp["color"]};">{html.escape(evp["status"])}</span></div>'
                 f'<div class="dd-ev-pulse-grid">'
                 f'<div class="dd-ev-cell"><div class="dd-metric-lbl">二壁FPT勝率</div><div style="font-family:JetBrains Mono,monospace;font-size:11px;font-weight:800;color:{evp["color"]};">{evp["tb_fpt"]:.1f}%</div></div>'
                 f'<div class="dd-ev-cell"><div class="dd-metric-lbl">損益分岐勝率</div><div style="font-family:JetBrains Mono,monospace;font-size:11px;font-weight:800;color:#cbd5e1;">{evp["be_wr"]:.1f}%</div></div>'
-                f'<div class="dd-ev-cell"><div class="dd-metric-lbl">RR比</div><div style="font-family:JetBrains Mono,monospace;font-size:11px;font-weight:800;color:#fde047;">1:{evp["rr"]:.2f}</div></div>'
+                f'<div class="dd-ev-cell"><div class="dd-metric-lbl">現在値RR比</div><div style="font-family:JetBrains Mono,monospace;font-size:11px;font-weight:800;color:#fde047;">1:{evp["rr"]:.2f}</div></div>'
                 f'<div class="dd-ev-cell"><div class="dd-metric-lbl">期待値エッジ</div><div style="font-family:JetBrains Mono,monospace;font-size:11px;font-weight:800;color:{evp["color"]};">{ed_sgn}{evp["edge_pct"]:.1f}%</div></div>'
                 f'</div></div>',
                 unsafe_allow_html=True
             )
 
-            pos_active = st.toggle("保有現物ポジション管理HUD", key=f"cdd_pos_act_{sym}", value=False)
+            pos_active = st.toggle("保有現物ポジション管理HUD（トレーリングSLナビ）", key=f"cdd_pos_act_{sym}", value=False)
             if pos_active:
                 pc1, pc2, pc3 = st.columns([1.2, 1.2, 1.2])
                 p_ent = pc1.number_input("取得単価(USDT)", min_value=1e-9, value=float(curr_px), format="%.6f", key=f"cdd_pent_{sym}")
                 p_qty = pc2.number_input("保有数量", min_value=0.0001, value=round(100000.0 / max(curr_px * usdjpy, 1.0), 4), format="%.4f", key=f"cdd_pqty_{sym}")
-                p_sl = pc3.number_input("逆指値SL(USDT)", min_value=1e-9, value=float(sl_ref), format="%.6f", key=f"cdd_psl_{sym}")
+                p_sl = pc3.number_input("初期SL(USDT)", min_value=1e-9, value=float(sl_ref), format="%.6f", key=f"cdd_psl_{sym}")
                 pnl_jpy = (curr_px - p_ent) * p_qty * usdjpy
                 pnl_pct = (curr_px - p_ent) / max(p_ent, 1e-12) * 100.0
-                r_mult = (curr_px - p_ent) / max(abs(p_ent - p_sl), curr_px * 0.002)
+                r_unit = max(abs(p_ent - p_sl), curr_px * 0.002)
+                r_mult = (curr_px - p_ent) / r_unit
                 p_col = "#10b981" if pnl_jpy >= 0 else "#ef4444"
+
+                if r_mult >= 1.5:
+                    trail_sl = round_crypto_px(max(p_sl, p_ent + r_unit * 0.8))
+                    trail_msg = f"🔥 +1.5R突破！SLを {fmt_usdt(trail_sl)} (+0.8R利益確定ライン) へ引き上げ推奨"
+                elif r_mult >= 1.0:
+                    trail_sl = round_crypto_px(max(p_sl, p_ent * 1.002))
+                    trail_msg = f"💰 +1.0R到達！50%利確＋SLを建値 {fmt_usdt(trail_sl)} へロック推奨"
+                else:
+                    trail_sl = p_sl
+                    trail_msg = f"🛡️ 初期SL {fmt_usdt(trail_sl)} を維持（国内取引所は販売所ではなく必ず『板取引/取引所』で注文）"
+
                 st.markdown(
                     f'<div class="dd-pos-hud{" loss" if pnl_jpy < 0 else ""}">'
                     f'<div style="display:flex;justify-content:space-between;font-size:10.5px;font-weight:800;">'
                     f'<span>SPOT POS // {fmt_qty(p_qty)} {sym} @ {fmt_usdt(p_ent)}</span>'
-                    f'<span style="color:{p_col};">{"+" if pnl_jpy>=0 else "-"}¥{abs(pnl_jpy):,.0f} ({pnl_pct:+.2f}% / {r_mult:+.2f}R)</span></div></div>',
+                    f'<span style="color:{p_col};">{"+" if pnl_jpy>=0 else "-"}¥{abs(pnl_jpy):,.0f} ({pnl_pct:+.2f}% / {r_mult:+.2f}R)</span></div>'
+                    f'<div style="font-size:9.8px;color:#fde047;margin-top:3px;">{html.escape(trail_msg)}</div></div>',
                     unsafe_allow_html=True
                 )
                 pos_ctx = {"active": True, "entry": p_ent, "qty": p_qty, "sl": p_sl}
+
         elif sel_dock == "レーダー":
+            st.markdown(
+                f'<div class="dd-canary-banner{" bear" if btc_reg["regime"]=="CRASH_GUARD" else ""}">'
+                f'<b>{html.escape(btc_reg["badge"])}</b><br>{html.escape(btc_reg["advice"])}</div>',
+                unsafe_allow_html=True
+            )
+            if oi_quad.get("valid"):
+                st.markdown(
+                    f'<div class="dd-canary-banner">'
+                    f'<b>📊 先物OI×価格 4象限（4h OI {oi_quad["oi_chg_4h"]:+.2f}% / 価格 {oi_quad["price_chg_4h"]:+.2f}%）:</b><br>'
+                    f'<span style="color:{oi_quad["color"]};font-weight:800;">{html.escape(oi_quad["quadrant"])}</span> — {html.escape(oi_quad["signal"])}</div>',
+                    unsafe_allow_html=True
+                )
+            if ob.get("valid"):
+                st.markdown(
+                    f'<div class="dd-canary-banner{" bear" if ob["imb_2pct"]<=38 else ""}">'
+                    f'<b>🧱 実板壁（{html.escape(ob["source"])} / スプレッド {ob["spread_pct"]:.3f}%）:</b><br>'
+                    f'{html.escape(ob["bias_label"])} ｜ 最強買い壁: <b>{fmt_usdt(ob["support_wall_px"])}</b> (${ob["support_wall_usd"]:,.0f}) / 最強売り壁: <b>{fmt_usdt(ob["resist_wall_px"])}</b> (${ob["resist_wall_usd"]:,.0f})</div>',
+                    unsafe_allow_html=True
+                )
             sess = get_crypto_session_regime()
             st.markdown(f'<div class="dd-canary-banner"><b>🕒 {html.escape(sess["label"])}</b><br>{html.escape(sess["advice"])}</div>', unsafe_allow_html=True)
-            if deriv.get("valid"):
-                st.markdown(
-                    f'<div class="dd-canary-banner{" bear" if deriv["funding_rate_pct"] >= 0.05 else ""}">'
-                    f'<b>📊 先物需給エッジ（{html.escape(deriv["source"])} / OI ${deriv["oi_usd"]/1e6:,.1f}M）:</b><br>{html.escape(deriv["edge_label"])}</div>',
-                    unsafe_allow_html=True
-                )
-            if sym != "BTC" and abs(traj["btc_lag_pct"]) >= 0.4:
-                is_bull_lag = traj["btc_lag_pct"] > 0
-                st.markdown(
-                    f'<div class="dd-canary-banner{" bear" if not is_bull_lag else ""}">'
-                    f'<b>{"🚀 対BTC 買い出遅れ検知" if is_bull_lag else "⚠️ 対BTC 連れ安警戒"} ({traj["btc_lag_pct"]:+.2f}%):</b> '
-                    f'直近1時間のBTC変動（β={traj["btc_beta"]}）に対して{sym}が{"出遅れており追従上昇余地" if is_bull_lag else "先行下落または連れ安リスク"}があります。</div>',
-                    unsafe_allow_html=True
-                )
+
         elif sel_dock == "シナリオ":
             st.markdown(
                 f'<div class="dd-sc-stack">'
@@ -1470,18 +1705,19 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
                 unsafe_allow_html=True
             )
         else:
-            st.markdown("##### 現物ポジション適正数量電卓（日本円許容損失ベース）")
+            st.markdown("##### 現物ポジション適正数量電卓（BTC地合い連動ロット補正）")
             sc1, sc2 = st.columns(2)
             risk_jpy = sc1.number_input("1回の許容損失額 (円)", min_value=500, value=10000, step=1000, key=f"cdd_risk_jpy_{sym}")
             budget_jpy = sc2.number_input("投資予算上限 (円)", min_value=5000, value=300000, step=10000, key=f"cdd_bud_jpy_{sym}")
+            lot_mult = 1.0 if sym == "BTC" else float(btc_reg.get("alt_lot_mult", 1.0))
             risk_per_coin_jpy = max((curr_px - sl_ref) * usdjpy, curr_px * usdjpy * 0.005)
-            opt_qty = min(risk_jpy / risk_per_coin_jpy, budget_jpy / max(curr_px * usdjpy, 1e-4))
+            opt_qty = min((risk_jpy * lot_mult) / risk_per_coin_jpy, (budget_jpy * lot_mult) / max(curr_px * usdjpy, 1e-4))
             est_cost_jpy = opt_qty * curr_px * usdjpy
             st.markdown(
                 f'<div class="dd-ev-grid">'
-                f'<div class="dd-ev-cell"><div class="dd-metric-lbl">適正購入数量</div><div style="font-family:JetBrains Mono,monospace;font-size:11.5px;font-weight:800;color:#38bdf8;">{fmt_qty(opt_qty)} {sym}</div></div>'
+                f'<div class="dd-ev-cell"><div class="dd-metric-lbl">適正数量 (補正{lot_mult:.1f}x)</div><div style="font-family:JetBrains Mono,monospace;font-size:11.5px;font-weight:800;color:#38bdf8;">{fmt_qty(opt_qty)} {sym}</div></div>'
                 f'<div class="dd-ev-cell"><div class="dd-metric-lbl">必要投資額(円)</div><div style="font-family:JetBrains Mono,monospace;font-size:11.5px;font-weight:800;color:#fde047;">¥{est_cost_jpy:,.0f}</div></div>'
-                f'<div class="dd-ev-cell"><div class="dd-metric-lbl">SL到達時損失</div><div style="font-family:JetBrains Mono,monospace;font-size:11.5px;font-weight:800;color:#ef4444;">-¥{min(risk_jpy, est_cost_jpy):,.0f}</div></div>'
+                f'<div class="dd-ev-cell"><div class="dd-metric-lbl">SL到達時損失</div><div style="font-family:JetBrains Mono,monospace;font-size:11.5px;font-weight:800;color:#ef4444;">-¥{min(risk_jpy * lot_mult, est_cost_jpy):,.0f}</div></div>'
                 f'</div>',
                 unsafe_allow_html=True
             )
@@ -1489,7 +1725,7 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
 
         tf_c1, tf_c2 = st.columns([1.6, 2.4])
         sel_tf = tf_c1.selectbox("表示足", ["15分足(24h全体)", "1分足(直近90分ズーム)"], label_visibility="collapsed", key=f"cdd_tf_{sym}")
-        show_liq_asia = tf_c2.toggle("🧲 清算帯・Asia高安表示", value=True, key=f"cdd_liq_{sym}")
+        show_liq_asia = tf_c2.toggle("🧲 清算帯・Asia高安・板壁", value=True, key=f"cdd_liq_{sym}")
 
         alert_ctx = {
             "symbol": sym,
@@ -1507,6 +1743,10 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
                 {"yAxis": tp_ref, "lineStyle": {"color": "#10b981", "type": "dashed", "width": 1.3}, "label": {"formatter": f"TP {fmt_usdt(tp_ref)}", "color": "#6ee7b7", "fontSize": 8.5, "position": "insideStartTop"}},
                 {"yAxis": sl_ref, "lineStyle": {"color": "#ef4444", "type": "dashed", "width": 1.3}, "label": {"formatter": f"SL {fmt_usdt(sl_ref)}", "color": "#fca5a5", "fontSize": 8.5, "position": "insideStartBottom"}},
             ]
+            if show_liq_asia and ob.get("valid"):
+                ml_1m.append({"yAxis": ob["support_wall_px"], "lineStyle": {"color": "#34d399", "type": "dotted", "width": 1.1}, "label": {"formatter": f"買い壁 {fmt_usdt(ob['support_wall_px'])}", "color": "#6ee7b7", "fontSize": 8.0, "position": "insideEndBottom"}})
+                ml_1m.append({"yAxis": ob["resist_wall_px"], "lineStyle": {"color": "#fb7185", "type": "dotted", "width": 1.1}, "label": {"formatter": f"売り壁 {fmt_usdt(ob['resist_wall_px'])}", "color": "#fda4af", "fontSize": 8.0, "position": "insideEndTop"}})
+
             s_1m = [
                 {"id": "1分足", "name": "1分足", "type": "candlestick", "xAxisIndex": 0, "yAxisIndex": 0, "data": z1["ohlc"], "itemStyle": {"color": "rgba(16,185,129,.78)", "color0": "rgba(239,68,68,.78)", "borderColor": "#10b981", "borderColor0": "#ef4444", "borderWidth": 1}, "z": 14},
                 {"id": "9EMA", "name": "9EMA", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": z1["ema9"], "itemStyle": {"color": "#38bdf8"}, "lineStyle": {"color": "#38bdf8", "width": 1.4}, "smooth": 0.12, "showSymbol": False, "connectNulls": True, "z": 7},
@@ -1542,6 +1782,7 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
                 usdjpy=usdjpy,
                 pos_ctx=pos_ctx,
                 alert_ctx=alert_ctx,
+                enable_ws=True,
             )
             st.markdown(
                 f'<div class="dd-3way-strip"><span style="color:#7dd3fc;font-weight:800;">1分足・直近10分3分岐:</span>'
@@ -1562,6 +1803,9 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
                     ml_data.append({"yAxis": traj["asia_high"], "lineStyle": {"color": "#7dd3fc", "type": "dotted", "width": 1.1}, "label": {"formatter": f"Asia高 {fmt_usdt(traj['asia_high'])}", "color": "#7dd3fc", "fontSize": 8.0, "position": "insideEndTop"}})
                 if traj.get("asia_low"):
                     ml_data.append({"yAxis": traj["asia_low"], "lineStyle": {"color": "#fda4af", "type": "dotted", "width": 1.1}, "label": {"formatter": f"Asia安 {fmt_usdt(traj['asia_low'])}", "color": "#fda4af", "fontSize": 8.0, "position": "insideEndBottom"}})
+                if ob.get("valid"):
+                    ml_data.append({"yAxis": ob["support_wall_px"], "lineStyle": {"color": "#34d399", "type": "solid", "width": 1.2}, "label": {"formatter": f"🧱買い壁 {fmt_usdt(ob['support_wall_px'])}", "color": "#6ee7b7", "fontSize": 8.0, "position": "insideMiddleBottom"}})
+                    ml_data.append({"yAxis": ob["resist_wall_px"], "lineStyle": {"color": "#fb7185", "type": "solid", "width": 1.2}, "label": {"formatter": f"🧱売り壁 {fmt_usdt(ob['resist_wall_px'])}", "color": "#fda4af", "fontSize": 8.0, "position": "insideMiddleTop"}})
 
             ma_data = [
                 [{"name": "アジア(JST9-15)", "xAxis": "00:00", "itemStyle": {"color": "rgba(56,189,248,.03)"}, "label": {"position": "insideBottom", "color": "rgba(125,211,252,.65)", "fontSize": 8}}, {"xAxis": "06:00"}],
@@ -1622,6 +1866,7 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
                 usdjpy=usdjpy,
                 pos_ctx=pos_ctx,
                 alert_ctx=alert_ctx,
+                enable_ws=True,
             )
 
             st.markdown(
@@ -1633,8 +1878,8 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
             )
 
     with tab2:
-        st.markdown("##### 曜日 × 2時間枠 期待値ヒートマップ（UTC基準・過去15分足集計）")
-        hm = _compute_crypto_dow_heatmap(snap["df_15m"])
+        st.markdown("##### 曜日 × 2時間枠 期待値ヒートマップ（UTC基準・静的描画）")
+        hm = static_bundle.get("hm") or {"valid": False}
         if hm.get("valid"):
             _render_crypto_echarts(
                 {
@@ -1646,20 +1891,35 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
                     "visualMap": {"min": -hm["vmax"], "max": hm["vmax"], "orient": "horizontal", "left": "center", "bottom": 0, "inRange": {"color": ["#dc2626", "#1e293b", "#10b981"]}},
                     "series": [{"type": "heatmap", "data": hm["data"]}],
                 },
-                height=240, chart_key=f"cdd_hm_{sym}", symbol=sym, is_dual_grid=False
+                height=240, chart_key=f"cdd_hm_{sym}", symbol=sym, is_dual_grid=False, enable_ws=False
             )
         else:
             st.info("ヒートマップ集計用の過去データ蓄積中です。")
 
     with tab3:
-        st.markdown("##### 先物需給（Funding Rate / OI建玉）＆ 高解像度28分割 Volume Profile")
+        st.markdown("##### 実板オーダーブック壁・OI4象限・28分割 Volume Profile")
+        if ob.get("valid"):
+            st.markdown(
+                f'<div class="dd-dark-box" style="border-left:3px solid {ob["bias_color"]};">'
+                f'<b>🧱 実板解析 ({html.escape(ob["source"])}):</b> <span style="color:{ob["bias_color"]};font-weight:800;">{html.escape(ob["bias_label"])}</span> ｜ スプレッド: <b>{ob["spread_pct"]:.3f}%</b><br>'
+                f'・<b>±1%板厚:</b> 買い ${ob["bid_1pct_usd"]:,.0f} vs 売り ${ob["ask_1pct_usd"]:,.0f} (Bid比率 {ob["imb_1pct"]:.1f}%)<br>'
+                f'・<b>最強買い壁(支持):</b> <b style="color:#6ee7b7;">{fmt_usdt(ob["support_wall_px"])}</b> (${ob["support_wall_usd"]:,.0f}) ｜ '
+                f'<b>最強売り壁(抵抗):</b> <b style="color:#fda4af;">{fmt_usdt(ob["resist_wall_px"])}</b> (${ob["resist_wall_usd"]:,.0f})</div>',
+                unsafe_allow_html=True
+            )
+        if oi_quad.get("valid"):
+            st.markdown(
+                f'<div class="dd-dark-box" style="border-left:3px solid {oi_quad["color"]};">'
+                f'<b>📊 先物OI × 価格 4象限診断:</b> <span style="color:{oi_quad["color"]};font-weight:800;">{html.escape(oi_quad["quadrant"])}</span><br>'
+                f'4h OI変化率: <b>{oi_quad["oi_chg_4h"]:+.2f}%</b> ｜ 4h 価格変化率: <b>{oi_quad["price_chg_4h"]:+.2f}%</b> ｜ 判定: {html.escape(oi_quad["signal"])}</div>',
+                unsafe_allow_html=True
+            )
         if deriv.get("valid"):
             st.markdown(
                 f'<div class="dd-dark-box"><b>取引所:</b> {html.escape(deriv["source"])} ｜ '
-                f'<b>現在Funding Rate:</b> <b style="color:{deriv["edge_color"]};">{deriv["funding_rate_pct"]:+.4f}%</b> ｜ '
-                f'<b>次回予測FR:</b> {deriv["next_funding_pct"]:+.4f}% ｜ '
-                f'<b>未決済建玉(OI):</b> <b>${deriv["oi_usd"]:,.0f}</b> ({deriv["oi_coins"]:,.1f} {sym})<br>'
-                f'<b>エッジ判定:</b> <span style="color:{deriv["edge_color"]};font-weight:800;">{html.escape(deriv["edge_label"])}</span></div>',
+                f'<b>現在FR:</b> <b style="color:{deriv["edge_color"]};">{deriv["funding_rate_pct"]:+.4f}%</b> (年率換算 {deriv.get("fr_apr_pct",0):+.1f}%) ｜ '
+                f'<b>現物-先物ベーシス:</b> {deriv.get("basis_pct",0):+.3f}% ｜ '
+                f'<b>未決済建玉(OI):</b> <b>${deriv["oi_usd"]:,.0f}</b></div>',
                 unsafe_allow_html=True
             )
         vp28 = _compute_crypto_hires_vp28(df_1d, curr_px)
@@ -1672,7 +1932,7 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
                     "yAxis": {"type": "category", "data": vp28["labels"], "axisLabel": {"color": "#cbd5e1", "fontSize": 8.5, "interval": 1}},
                     "series": [{"type": "bar", "data": vp28["bars"], "barMaxWidth": 9, "markLine": {"symbol": ["none", "none"], "data": [{"yAxis": vp28["curr_bin_idx"], "lineStyle": {"color": "#ffffff", "type": "dashed", "width": 1.5}, "label": {"formatter": "現在値"}}]}}],
                 },
-                height=310, chart_key=f"cdd_vp28_{sym}", symbol=sym, is_dual_grid=False
+                height=310, chart_key=f"cdd_vp28_{sym}", symbol=sym, is_dual_grid=False, enable_ws=False
             )
 
     with tab4:
@@ -1680,7 +1940,8 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
         m_txt, m_src = _generate_crypto_memo_cached(
             sym, meta["name"], fmt_usdt(curr_px), fmt_usdt(traj["est_close_px"]),
             traj["dip_time"], traj["peak_time"], fmt_usdt(traj["bull_trig"]), fmt_usdt(traj["bull_target"]),
-            fmt_usdt(traj["bear_trig"]), in_style, deriv.get("edge_label", "-"), m_nonce
+            fmt_usdt(traj["bear_trig"]), in_style, deriv.get("edge_label", "-"),
+            oi_quad.get("quadrant", "-"), ob.get("bias_label", "-"), btc_reg["badge"], m_nonce
         )
         st.markdown(f'<div class="dd-memo-box"><div style="font-size:9.5px;color:#7dd3fc;font-weight:800;margin-bottom:5px;">{html.escape(m_src)}</div>{html.escape(m_txt).replace(chr(10), "<br>")}</div>', unsafe_allow_html=True)
         if st.button("🔄 AIインベストメントメモを再生成", key=f"cdd_regen_{sym}", use_container_width=True):
@@ -1716,6 +1977,7 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
     }
     sync_dd_to_shared(sym, dd_summary_obj, persist=True)
 
+    # 超軽量15秒ライブパッチ（5m/1m最新データのみ取得し、保持済み過去分布と合成）
     if hasattr(st, "fragment") and auto_sync:
         @st.fragment(run_every="15s")
         def _cdd_live_patch():
@@ -1723,7 +1985,7 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
             st.session_state[frag_run_key] = runs
             if runs <= 1:
                 return
-            st_tick = _compute_snap()
+            st_tick = _compute_fast_snap(include_heavy_extras=False)
             if not st_tick.get("valid"):
                 return
             tr_t = st_tick["traj"]
@@ -1798,4 +2060,5 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
                         },
                     },
                 )
+
         _cdd_live_patch()
