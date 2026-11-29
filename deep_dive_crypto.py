@@ -8,13 +8,13 @@ from concurrent.futures import ThreadPoolExecutor
 from core_crypto import (
     now_jst, now_utc, normalize_symbol, resolve_crypto_metadata,
     fmt_usdt, fmt_jpy, fmt_dual_px, fmt_qty, get_crypto_session_regime,
-    fetch_usdjpy_rate, fetch_fear_and_greed,
-    fetch_crypto_5m_cached, fetch_crypto_1m_cached, fetch_crypto_1d_cached,
+    fetch_usdjpy_rate, fetch_fear_and_greed, fetch_crypto_derivatives_metrics,
+    fetch_crypto_5m_cached, fetch_crypto_1m_cached, fetch_crypto_15m_cached, fetch_crypto_1d_cached,
     fetch_crypto_news_feed, load_symbol_intel, sync_dd_to_shared,
-    db_get, db_set, call_real_llm_api, load_gemini_cfg
+    db_get, db_set
 )
 
-CRYPTO_LEDGER_KEY = "crypto_dd_forecast_ledger_v1"
+CRYPTO_LEDGER_KEY = "crypto_dd_forecast_ledger_v2"
 
 # =========================================================================
 # 1. CSS（スマホ横並び最適化・低ノイズダークプロ端末）
@@ -41,11 +41,9 @@ def _inject_crypto_dd_css():
         '[data-testid="stToggle"] label p{font-family:"JetBrains Mono",sans-serif!important;font-size:9.8px!important;font-weight:700!important;color:#cbd5e1!important;white-space:nowrap!important;}'
         '[data-testid="stTextInput"] input,[data-testid="stSelectbox"]>div>div{background:#0b1120!important;border:1px solid rgba(148,163,184,.16)!important;border-radius:7px!important;min-height:34px!important;height:34px!important;font-family:"JetBrains Mono",monospace!important;font-size:11px!important;color:#f8fafc!important;padding-top:0!important;padding-bottom:0!important;}'
         '.pill-badge{display:inline-flex;align-items:center;gap:4px;font-family:"JetBrains Mono",monospace;font-size:9px;font-weight:700;padding:1.5px 6px;border-radius:4px;background:#111827;border:1px solid rgba(148,163,184,.14);color:#94a3b8;margin-right:4px;}'
-        '.dd-led-dot{width:5px;height:5px;border-radius:50%;display:inline-block;flex-shrink:0;}'
-        '.dd-macro-strip,.dd-status-strip,.dd-inst-ribbon,.dd-chip-ribbon{display:flex;flex-wrap:nowrap;overflow-x:auto;gap:4px;scrollbar-width:none;}'
-        '.dd-macro-strip::-webkit-scrollbar,.dd-status-strip::-webkit-scrollbar,.dd-inst-ribbon::-webkit-scrollbar,.dd-chip-ribbon::-webkit-scrollbar,.dd-mtf-bar::-webkit-scrollbar{display:none;}'
+        '.dd-macro-strip{display:flex;flex-wrap:nowrap;overflow-x:auto;gap:4px;scrollbar-width:none;padding:1px 0 3px 0;}'
+        '.dd-macro-strip::-webkit-scrollbar{display:none;}'
         '.dd-macro-chip{flex-shrink:0;background:#0b1120;border:1px solid rgba(148,163,184,.12);border-radius:5px;padding:2px 6px;font-family:"JetBrains Mono",monospace;font-variant-numeric:tabular-nums;font-size:9.5px;display:inline-flex;align-items:center;gap:4px;}'
-        '.dd-st-pill{flex-shrink:0;font-size:9.5px;font-weight:700;padding:2px 7px;border-radius:5px;background:#0b1120;border:1px solid rgba(148,163,184,.14);color:#cbd5e1;display:inline-flex;align-items:center;gap:4px;font-variant-numeric:tabular-nums;}'
         '.dd-hero-card{background:#0b1120;border:1px solid rgba(148,163,184,.14);border-left:3px solid #38bdf8;border-radius:8px;padding:7px 10px;margin:2px 0 4px 0;}'
         '.dd-winrate-bar{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;background:#050811;border:1px solid rgba(148,163,184,.10);border-radius:6px;padding:4px 5px;margin-top:5px;text-align:center;}'
         '.dd-metric-val{font-family:"JetBrains Mono",monospace;font-variant-numeric:tabular-nums;font-size:11px;font-weight:800;color:#f8fafc;margin-top:1px;}'
@@ -61,61 +59,33 @@ def _inject_crypto_dd_css():
         '.dd-dock-nav [data-testid="stRadio"] label:has(input:checked){background:rgba(56,189,248,.16)!important;border-color:rgba(56,189,248,.45)!important;}'
         '.dd-dock-nav [data-testid="stRadio"] label:has(input:checked) p{color:#38bdf8!important;font-weight:800!important;}'
         '.dd-fusion-cmd-card{background:#111827;border:1px solid rgba(56,189,248,.22);border-left:2.5px solid #38bdf8;border-radius:7px;padding:7px 9px;margin-bottom:5px;font-variant-numeric:tabular-nums;}'
-        '.dd-fusion-grid,.dd-pos-grid,.dd-ev-pulse-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin-top:5px;}'
-        '.dd-fusion-cell,.dd-pos-cell,.dd-ev-cell{background:#050811;border:1px solid rgba(148,163,184,.09);border-radius:5px;padding:4px 5px;}'
+        '.dd-fusion-grid,.dd-ev-pulse-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin-top:5px;}'
+        '.dd-fusion-cell,.dd-ev-cell{background:#050811;border:1px solid rgba(148,163,184,.09);border-radius:5px;padding:4px 5px;}'
         '.dd-pos-hud{background:#111827;border:1px solid rgba(148,163,184,.12);border-left:2.5px solid #10b981;border-radius:7px;padding:7px 9px;margin:4px 0 5px 0;font-variant-numeric:tabular-nums;}'
         '.dd-pos-hud.loss{border-left-color:#ef4444;}'
         '.dd-ev-pulse{background:#111827;border:1px solid rgba(148,163,184,.11);border-left:2.5px solid #38bdf8;border-radius:7px;padding:6px 8px;margin:4px 0 5px 0;font-variant-numeric:tabular-nums;}'
         '.dd-canary-banner{background:#111827;border:1px solid rgba(16,185,129,.25);border-left:2.5px solid #10b981;border-radius:6px;padding:5px 8px;margin-bottom:5px;font-size:10.5px;line-height:1.45;color:#d1fae5;}'
         '.dd-canary-banner.bear{border-color:rgba(239,68,68,.25);border-left-color:#ef4444;color:#fecaca;}'
-        '.dd-mtf-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:nowrap;overflow-x:auto;gap:4px;background:#111827;border:1px solid rgba(148,163,184,.11);border-radius:6px;padding:4px 7px;margin-bottom:5px;scrollbar-width:none;}'
-        '.dd-mtf-pills{display:inline-flex;align-items:center;gap:4px;flex-shrink:0;}'
-        '.dd-mtf-led{font-family:"JetBrains Mono",monospace;font-variant-numeric:tabular-nums;font-size:9.3px;font-weight:800;padding:1.5px 5.5px;border-radius:4px;border:1px solid rgba(148,163,184,.14);background:#050811;display:inline-flex;align-items:center;gap:4px;flex-shrink:0;}'
-        '.dd-mtf-sum{font-family:"JetBrains Mono",monospace;font-size:9.3px;font-weight:800;padding:1.5px 6px;border-radius:4px;background:#050811;border:1px solid rgba(148,163,184,.14);flex-shrink:0;}'
-        '.dd-inst-pill-card{flex:1 0 116px;background:#111827;border:1px solid rgba(148,163,184,.10);border-radius:6px;padding:4.5px 7px;text-align:left;}'
-        '.dd-ladder-wrap{background:#050811;border:1px solid rgba(148,163,184,.10);border-radius:6px;padding:5px 7px;font-family:"JetBrains Mono",monospace;font-variant-numeric:tabular-nums;}'
-        '.dd-lad-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2.5px 6px;border-radius:4px;font-size:10px;margin-bottom:2px;background:#111827;}'
-        '.dd-lad-now{display:flex;align-items:center;justify-content:space-between;padding:4px 7px;margin:3px 0;border-radius:4px;background:#111827;border:1px solid rgba(56,189,248,.35);font-size:10.5px;font-weight:800;color:#fff;}'
-        '.dd-lad-bar-bg{width:46px;height:3.5px;background:rgba(148,163,184,.14);border-radius:99px;overflow:hidden;flex-shrink:0;}'
-        '.dd-breaking-ticker{display:flex;align-items:center;gap:6px;background:#111827;border:1px solid rgba(239,68,68,.28);border-left:2.5px solid #ef4444;border-radius:5px;padding:3px 8px;margin-bottom:4px;font-size:10.2px;color:#fecaca;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}'
-        '.dd-breaking-ticker.bull{border-color:rgba(16,185,129,.28);border-left-color:#10b981;color:#d1fae5;}'
         '.dd-sc-stack{display:grid;grid-template-columns:1fr;gap:6px;margin:5px 0 7px 0;}'
         '.dd-sc-card{background:#111827;border:1px solid rgba(148,163,184,.10);border-radius:7px;padding:7px 9px;}'
         '.dd-sc-top{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;}'
         '.dd-sc-price{font-family:"JetBrains Mono",monospace;font-variant-numeric:tabular-nums;font-size:13.5px;font-weight:800;color:#f8fafc;}'
-        '.dd-sc-pct{font-family:"JetBrains Mono",monospace;font-variant-numeric:tabular-nums;font-size:10.2px;font-weight:700;margin-top:2px;}'
-        '.dd-sc-bar-bg{width:100%;height:3px;background:rgba(148,163,184,.12);border-radius:99px;margin-top:5px;overflow:hidden;}'
-        '.dd-sc-bar-fill{height:100%;border-radius:99px;}'
         '.dd-3way-strip{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;background:#0b1120;border:1px solid rgba(148,163,184,.12);border-radius:6px;padding:4px 8px;margin:3px 0 4px 0;font-family:"JetBrains Mono",monospace;font-variant-numeric:tabular-nums;font-size:10.2px;}'
-        '.dd-legend-panel{background:#0b1120;border:1px solid rgba(148,163,184,.10);border-radius:7px;padding:5px 8px;margin:3px 0 5px 0;}'
-        '.dd-trans-banner{font-size:10.3px;font-weight:700;line-height:1.4;padding:4px 7px;border-radius:4px;margin-bottom:4px;border-left:2.5px solid #38bdf8;background:#111827;color:#e2e8f0;}'
-        '.dd-trans-banner.exp-up{border-left-color:#10b981;color:#d1fae5;}'
-        '.dd-trans-banner.exp-down{border-left-color:#ef4444;color:#fecaca;}'
-        '.dd-leg-pill{flex-shrink:0;display:inline-flex;align-items:center;gap:4px;background:#111827;border:1px solid rgba(148,163,184,.12);border-radius:4px;padding:1.5px 6.5px;font-size:9.2px;font-weight:700;color:#94a3b8;}'
-        '.dd-prob-meter{background:#0b1120;border:1px solid rgba(148,163,184,.10);border-radius:7px;padding:6px 9px;margin:3px 0 6px 0;}'
-        '.dd-prob-stack{display:flex;width:100%;height:6px;border-radius:99px;overflow:hidden;background:#050811;margin:4px 0 5px 0;border:1px solid rgba(148,163,184,.10);}'
-        '.dd-prob-legend{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;font-family:"JetBrains Mono",monospace;font-variant-numeric:tabular-nums;font-size:9.3px;text-align:center;}'
-        '.dd-dow-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin-top:5px;}'
-        '.dd-dow-cell{background:#111827;border:1px solid rgba(148,163,184,.10);border-radius:5px;padding:5px 3px;text-align:center;font-variant-numeric:tabular-nums;}'
-        '.dd-dark-box{background:#0b1120;border:1px solid rgba(148,163,184,.10);padding:8px 10px;border-radius:7px;margin-bottom:7px;font-size:11px;line-height:1.58;color:#cbd5e1;}'
-        '.dd-warn-box{background:#111827;border:1px solid rgba(239,68,68,.26);border-left:2.5px solid #ef4444;padding:7px 10px;border-radius:7px;margin-bottom:6px;font-size:11px;line-height:1.55;color:#fecaca;}'
-        '.dd-quant-box{background:#111827;border:1px solid rgba(16,185,129,.24);border-left:2.5px solid #10b981;padding:7px 10px;border-radius:7px;margin-bottom:6px;font-size:11px;line-height:1.55;color:#d1fae5;}'
-        '.dd-memo-box{background:#0b1120;border:1px solid rgba(148,163,184,.12);border-left:2.5px solid #38bdf8;padding:9px 11px;border-radius:7px;margin-bottom:8px;font-size:11.3px;line-height:1.68;color:#f1f5f9;}'
         '.dd-guide-box{background:#111827;border:1px solid rgba(56,189,248,.22);border-left:2.5px solid #38bdf8;padding:8px 10px;border-radius:7px;font-size:10.8px;line-height:1.6;color:#e0f2fe;}'
         '.dd-ev-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-top:6px;}'
         '.dd-ws-badge{display:flex;align-items:center;justify-content:space-between;background:#0b1120;border:1px solid rgba(16,185,129,.28);border-left:2.5px solid #10b981;border-radius:5px;padding:2.5px 8px;margin:1px 0 3px 0;font-family:"JetBrains Mono",monospace;font-size:9.5px;color:#6ee7b7;}'
         'iframe[height="0"]{display:none!important;height:0!important;margin:0!important;padding:0!important;}'
         '@media (min-width:768px){.dd-sc-stack{grid-template-columns:repeat(3,1fr);}}'
         '@media (max-width:640px){'
-        '[data-testid="stHorizontalBlock"]:has([data-testid="stNumberInput"]),[data-testid="stHorizontalBlock"]:has([data-testid="stSlider"]){flex-wrap:wrap!important;}'
-        '[data-testid="stHorizontalBlock"]:has([data-testid="stNumberInput"])>[data-testid="stColumn"],[data-testid="stHorizontalBlock"]:has([data-testid="stSlider"])>[data-testid="stColumn"]{flex:1 1 calc(50% - 4px)!important;min-width:calc(50% - 4px)!important;}'
-        '.dd-fusion-grid,.dd-pos-grid,.dd-ev-pulse-grid,.dd-winrate-bar,.dd-prob-legend{grid-template-columns:repeat(2,1fr);}'
+        '[data-testid="stHorizontalBlock"]:has([data-testid="stNumberInput"]){flex-wrap:wrap!important;}'
+        '[data-testid="stHorizontalBlock"]:has([data-testid="stNumberInput"])>[data-testid="stColumn"]{flex:1 1 calc(50% - 4px)!important;min-width:calc(50% - 4px)!important;}'
+        '.dd-fusion-grid,.dd-ev-pulse-grid,.dd-winrate-bar{grid-template-columns:repeat(2,1fr);}'
         '}'
     )
     st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
 
 # =========================================================================
-# 2. 確率・モンテカルロ・コピーバー・ポジションHUD
+# 2. 確率・モンテカルロ・コピーバー・時計・非破壊パッチ
 # =========================================================================
 def _norm_cdf(x: float) -> float:
     return 0.5 * math.erfc(-x / math.sqrt(2.0))
@@ -130,25 +100,6 @@ def _calc_first_passage_prob(curr_px: float, target_px: float, rem_sigma_pct: fl
     sig_t = max(rem_sigma_pct, 1e-4)
     prob = (_norm_cdf((-b + mu_t) / sig_t) + math.exp(min((2.0 * mu_t * b) / (sig_t ** 2), 50.0)) * _norm_cdf((-b - mu_t) / sig_t)) * 100.0
     return round(float(np.clip(prob, 1.0, 99.0)), 1)
-
-def _calc_two_barrier_tp_prob(curr_px: float, tp_px: float, sl_px: float, rem_sigma_pct: float, rem_drift_pct: float = 0.0) -> float:
-    if curr_px <= 0 or tp_px <= 0 or sl_px <= 0:
-        return 0.0
-    if curr_px <= sl_px:
-        return 0.0
-    if curr_px >= tp_px:
-        return 99.0
-    d_tp, d_sl, mu = math.log(tp_px / curr_px), math.log(curr_px / sl_px), rem_drift_pct
-    sig2 = max(rem_sigma_pct ** 2, 1e-6)
-    if abs(mu) < 1e-5:
-        p_hit = d_sl / max(d_tp + d_sl, 1e-6)
-    else:
-        kd = (2.0 * mu) / sig2
-        den = math.exp(np.clip(kd * (d_tp + d_sl), -40.0, 40.0)) - 1.0
-        p_hit = (math.exp(np.clip(kd * d_sl, -40.0, 40.0)) - 1.0) / den if abs(den) > 1e-9 else (d_sl / max(d_tp + d_sl, 1e-6))
-    p_tp = _calc_first_passage_prob(curr_px, tp_px, rem_sigma_pct, rem_drift_pct) / 100.0
-    p_sl = _calc_first_passage_prob(curr_px, sl_px, rem_sigma_pct, rem_drift_pct) / 100.0
-    return round(float(np.clip(min(p_hit * min(1.0, p_tp + p_sl * (1.0 - p_tp)), p_tp) * 100.0, 1.0, 99.0)), 1)
 
 def _run_vectorized_mc_crypto(curr_px: float, tp_px: float, sl_px: float, bull_trig: float, bear_trig: float, rem_sigma_pct: float, rem_drift_pct: float, n_steps: int = 36, n_paths: int = 500) -> dict:
     if curr_px <= 0:
@@ -297,13 +248,13 @@ def _dispatch_live_patch(chart_key: str, patch_payload: dict):
     components.html(html_bridge, height=0)
 
 # =========================================================================
-# 3. ECharts 描画エンジン（OKX 公開WebSocket 直結 + 非破壊パッチ + 横画面FS）
+# 3. 魔改造①・⑤：OKX + Bybit 二重化公開WebSocket（リアル約定CVD＆クジラ検知）
 # =========================================================================
 def _render_crypto_echarts(
     option_dict: dict,
-    height: int = 380,
+    height: int = 420,
     chart_key: str = "cdd_default",
-    ws_inst_id: str = "BTC-USDT",
+    symbol: str = "BTC",
     is_1m_mode: bool = False,
     usdjpy: float = 150.0,
     pos_ctx: dict = None,
@@ -311,9 +262,8 @@ def _render_crypto_echarts(
 ):
     opt_json = json.dumps(option_dict, ensure_ascii=False)
     safe_ck = re.sub(r"[^A-Za-z0-9_\-]", "_", str(chart_key or "cdd_default"))
-    ws_inst_js = json.dumps(str(ws_inst_id or "BTC-USDT").strip().upper())
-    is_1m_js = "true" if is_1m_mode else "false"
-    usdjpy_js = float(usdjpy or 150.0)
+    sym_u = normalize_symbol(symbol)
+    whale_th = 200000.0 if sym_u in ("BTC", "ETH") else 50000.0
     pos_ctx_js = json.dumps(pos_ctx if isinstance(pos_ctx, dict) else {"active": False}, ensure_ascii=False)
     alert_ctx_js = json.dumps(alert_ctx if isinstance(alert_ctx, dict) else {}, ensure_ascii=False)
 
@@ -323,15 +273,21 @@ def _render_crypto_echarts(
     </head><body><div id="wrap"><div id="top-bar"><div id="ws-live-badge" style="display:inline-flex;align-items:center;background:#111827;border:1px solid rgba(56,189,248,.35);border-radius:4px;padding:1px 5px;font-family:'JetBrains Mono',monospace;font-size:9px;flex-shrink:0;">WS接続中</div><div id="hud-line">👆 タップ / ホバーで精密数値表示</div><div id="ctrl-bar"><button id="snd-btn" onclick="toggleSound()">🔇 音声OFF</button><button id="rst-btn" onclick="resetZoom()">↺</button><button id="fs-btn" onclick="toggleFS()">⛶ 横拡大</button></div></div><div id="c"></div></div><script>
       var CHART_KEY = {json.dumps(safe_ck)};
       var STORAGE_KEY = 'cdd_dz_' + CHART_KEY;
-      var OKX_INST = {ws_inst_js};
-      var IS_1M_MODE = {is_1m_js};
-      var USDJPY = {usdjpy_js};
+      var SYM = {json.dumps(sym_u)};
+      var OKX_INST = SYM + '-USDT';
+      var BYBIT_SYM = SYM + 'USDT';
+      var WHALE_TH = {whale_th};
+      var IS_1M_MODE = {'true' if is_1m_mode else 'false'};
+      var USDJPY = {float(usdjpy or 150.0)};
       var POS_CTX = {pos_ctx_js};
       var ALERT_CTX = {alert_ctx_js};
       var isUserHovering = false;
       var osOrientationLocked = false;
       var latestPx = null;
       var prevTickPx = null;
+      var liveCvdDelta = 0.0;
+      var whaleBanner = '';
+      var whaleExpireTs = 0;
       var dirty = false;
       var soundEnabled = false;
       try {{ soundEnabled = (sessionStorage.getItem('cdd_sound_enabled') === '1'); }} catch (e) {{}}
@@ -438,7 +394,7 @@ def _render_crypto_echarts(
 
       function fireCooldownedAlert(key, freq, speechText) {{
         var now = Date.now();
-        if (lastAlertTs[key] && (now - lastAlertTs[key]) < 60000) return;
+        if (lastAlertTs[key] && (now - lastAlertTs[key]) < 45000) return;
         lastAlertTs[key] = now;
         playBeep(freq, 160);
         speakAlert(speechText);
@@ -446,10 +402,9 @@ def _render_crypto_echarts(
 
       function checkPriceAlerts(px) {{
         if (!soundEnabled || !ALERT_CTX || !px || px <= 0) return;
-        var sym = String(ALERT_CTX.symbol || '');
         var elo = Number(ALERT_CTX.entry_lo || 0), ehi = Number(ALERT_CTX.entry_hi || 0);
         var hr = Number(ALERT_CTX.half_r || 0), tp = Number(ALERT_CTX.tp || 0), sl = Number(ALERT_CTX.sl || 0);
-        if (elo > 0 && ehi >= elo && px >= elo && px <= ehi) fireCooldownedAlert('ENTRY', 660, sym + '、エントリーゾーン到達');
+        if (elo > 0 && ehi >= elo && px >= elo && px <= ehi) fireCooldownedAlert('ENTRY', 660, SYM + '、エントリーゾーン到達');
         if (hr > 0 && px >= hr) fireCooldownedAlert('HALFR', 980, 'プラス1R到達、半分利確ラインです');
         if (tp > 0 && px >= tp) fireCooldownedAlert('TP', 1175, '利確目標到達');
         if (sl > 0 && px <= sl * 1.002) fireCooldownedAlert('SL', 320, '損切りライン警戒');
@@ -487,6 +442,7 @@ def _render_crypto_echarts(
         try {{
           var d = ev.data;
           if (!d || d.type !== 'DD_LIVE_PATCH' || d.chartKey !== CHART_KEY) return;
+          liveCvdDelta = 0.0;
           var p = d.payload || {{}};
           if (p.pos_ctx) POS_CTX = p.pos_ctx;
           if (p.alert_ctx) ALERT_CTX = p.alert_ctx;
@@ -515,38 +471,116 @@ def _render_crypto_echarts(
         }} catch (e) {{}}
       }});
 
-      // OKX 公開WebSocket（APIキー不要・リアルタイムティック直結）
+      // 魔改造①・⑤：OKX 公開WS (tickers + trades リアルCVD＆クジラ検知) → 失敗時 Bybit 公開WS 自動フォールバック
       var ws = null;
+      var wsMode = 'OKX';
       function connectOkxWS() {{
+        wsMode = 'OKX';
         var badge = document.getElementById('ws-live-badge');
         try {{
           if (ws) {{ ws.onclose = null; try {{ ws.close(); }} catch (e) {{}} }}
           ws = new WebSocket('wss://ws.okx.com:8443/ws/v5/public');
         }} catch (err) {{
-          if (badge) badge.innerHTML = '<span style="color:#ef4444;">WS再試行中</span>';
-          setTimeout(connectOkxWS, 3000);
+          connectBybitWS();
           return;
         }}
         ws.onopen = function() {{
           if (badge) badge.innerHTML = '<span style="color:#10b981;font-weight:800;">● OKX WS</span>&nbsp;<span style="color:#94a3b8;">' + OKX_INST + '</span>';
-          ws.send(JSON.stringify({{ op: 'subscribe', args: [{{ channel: 'tickers', instId: OKX_INST }}] }}));
+          ws.send(JSON.stringify({{ op: 'subscribe', args: [{{ channel: 'tickers', instId: OKX_INST }}, {{ channel: 'trades', instId: OKX_INST }}] }}));
         }};
         ws.onmessage = function(evt) {{
           try {{
             var msg = JSON.parse(evt.data);
-            if (msg && Array.isArray(msg.data) && msg.data.length > 0) {{
+            if (msg && msg.event === 'error') {{
+              ws.onclose = null;
+              try {{ ws.close(); }} catch (e) {{}}
+              connectBybitWS();
+              return;
+            }}
+            var ch = msg && msg.arg ? msg.arg.channel : '';
+            if (ch === 'tickers' && Array.isArray(msg.data) && msg.data.length > 0) {{
               var px = Number(msg.data[0].last);
               if (!isNaN(px) && px > 0) {{
                 if (latestPx !== null) prevTickPx = latestPx;
                 latestPx = px;
                 dirty = true;
               }}
+            }} else if (ch === 'trades' && Array.isArray(msg.data)) {{
+              for (var k = 0; k < msg.data.length; k++) {{
+                var tr = msg.data[k];
+                var tpx = Number(tr.px), tsz = Number(tr.sz), side = String(tr.side || '');
+                if (!isNaN(tpx) && !isNaN(tsz) && tpx > 0 && tsz > 0) {{
+                  if (latestPx !== null) prevTickPx = latestPx;
+                  latestPx = tpx;
+                  var usdVal = tpx * tsz;
+                  liveCvdDelta += (side === 'buy' ? tsz : -tsz);
+                  if (usdVal >= WHALE_TH) {{
+                    var kStr = '$' + Math.round(usdVal / 1000) + 'k';
+                    whaleBanner = (side === 'buy' ? '<span style="color:#10b981;font-weight:900;">🐋 WHALE BUY ' + kStr + '</span>' : '<span style="color:#ef4444;font-weight:900;">🐋 WHALE SELL ' + kStr + '</span>');
+                    whaleExpireTs = Date.now() + 12000;
+                    fireCooldownedAlert('WHALE_' + side, side === 'buy' ? 1046 : 392, (side === 'buy' ? 'クジラ大口買い、' : 'クジラ大口売り、') + Math.round(usdVal / 1000) + '千ドル検知');
+                  }}
+                  dirty = true;
+                }}
+              }}
             }}
           }} catch (e) {{}}
         }};
         ws.onclose = function() {{
-          if (badge) badge.innerHTML = '<span style="color:#f59e0b;">WS再接続中</span>';
-          setTimeout(connectOkxWS, 2500);
+          if (wsMode === 'OKX') {{
+            setTimeout(connectOkxWS, 3000);
+          }}
+        }};
+      }}
+
+      function connectBybitWS() {{
+        wsMode = 'BYBIT';
+        var badge = document.getElementById('ws-live-badge');
+        try {{
+          if (ws) {{ ws.onclose = null; try {{ ws.close(); }} catch (e) {{}} }}
+          ws = new WebSocket('wss://stream.bybit.com/v5/public/spot');
+        }} catch (err) {{
+          if (badge) badge.innerHTML = '<span style="color:#f59e0b;">15sパッチ稼働中</span>';
+          return;
+        }}
+        ws.onopen = function() {{
+          if (badge) badge.innerHTML = '<span style="color:#38bdf8;font-weight:800;">● BYBIT WS</span>&nbsp;<span style="color:#94a3b8;">' + BYBIT_SYM + '</span>';
+          ws.send(JSON.stringify({{ op: 'subscribe', args: ['tickers.' + BYBIT_SYM, 'publicTrade.' + BYBIT_SYM] }}));
+        }};
+        ws.onmessage = function(evt) {{
+          try {{
+            var msg = JSON.parse(evt.data);
+            var topic = String(msg.topic || '');
+            if (topic.indexOf('tickers.') === 0 && msg.data && msg.data.lastPrice) {{
+              var px = Number(msg.data.lastPrice);
+              if (!isNaN(px) && px > 0) {{
+                if (latestPx !== null) prevTickPx = latestPx;
+                latestPx = px;
+                dirty = true;
+              }}
+            }} else if (topic.indexOf('publicTrade.') === 0 && Array.isArray(msg.data)) {{
+              for (var k = 0; k < msg.data.length; k++) {{
+                var tr = msg.data[k];
+                var tpx = Number(tr.p), tsz = Number(tr.v), side = String(tr.S || '').toLowerCase();
+                if (!isNaN(tpx) && !isNaN(tsz) && tpx > 0 && tsz > 0) {{
+                  if (latestPx !== null) prevTickPx = latestPx;
+                  latestPx = tpx;
+                  var usdVal = tpx * tsz;
+                  liveCvdDelta += (side === 'buy' ? tsz : -tsz);
+                  if (usdVal >= WHALE_TH) {{
+                    var kStr = '$' + Math.round(usdVal / 1000) + 'k';
+                    whaleBanner = (side === 'buy' ? '<span style="color:#10b981;font-weight:900;">🐋 WHALE BUY ' + kStr + '</span>' : '<span style="color:#ef4444;font-weight:900;">🐋 WHALE SELL ' + kStr + '</span>');
+                    whaleExpireTs = Date.now() + 12000;
+                    fireCooldownedAlert('WHALE_' + side, side === 'buy' ? 1046 : 392, (side === 'buy' ? 'クジラ大口買い、' : 'クジラ大口売り、') + Math.round(usdVal / 1000) + '千ドル検知');
+                  }}
+                  dirty = true;
+                }}
+              }}
+            }}
+          }} catch (e) {{}}
+        }};
+        ws.onclose = function() {{
+          setTimeout(connectBybitWS, 3500);
         }};
       }}
 
@@ -557,10 +591,11 @@ def _render_crypto_echarts(
         var tCol = (prevTickPx !== null && latestPx > prevTickPx) ? '#10b981' : ((prevTickPx !== null && latestPx < prevTickPx) ? '#ef4444' : '#38bdf8');
         var tArr = (prevTickPx !== null && latestPx > prevTickPx) ? '▲' : ((prevTickPx !== null && latestPx < prevTickPx) ? '▼' : '');
         var badge = document.getElementById('ws-live-badge');
-        if (badge) badge.innerHTML = '<span style="color:#10b981;font-weight:800;">● WS</span>&nbsp;<b style="color:' + tCol + ';">' + fmtPx(latestPx) + tArr + '</b>';
+        if (badge) badge.innerHTML = '<span style="color:#10b981;font-weight:800;">● ' + wsMode + '</span>&nbsp;<b style="color:' + tCol + ';">' + fmtPx(latestPx) + tArr + '</b>';
         var hudEl = document.getElementById('hud-line');
         if (hudEl && !isUserHovering) {{
-          hudEl.innerHTML = '<span style="color:#10b981;font-weight:800;">● LIVE</span> ' + OKX_INST + ': <b style="color:' + tCol + ';">' + fmtPx(latestPx) + ' ' + tArr + '</b>' + buildPosSnippet(latestPx);
+          var wSnip = (Date.now() < whaleExpireTs && whaleBanner) ? (' &nbsp;|&nbsp; ' + whaleBanner) : '';
+          hudEl.innerHTML = '<span style="color:#10b981;font-weight:800;">● LIVE</span> ' + SYM + ': <b style="color:' + tCol + ';">' + fmtPx(latestPx) + ' ' + tArr + '</b>' + wSnip + buildPosSnippet(latestPx);
         }}
         var curOpt = chart.getOption();
         if (!curOpt || !Array.isArray(curOpt.series)) return;
@@ -581,6 +616,15 @@ def _render_crypto_echarts(
               if (!isNaN(Number(bar[3]))) bar[3] = Math.max(Number(bar[3]), latestPx);
               upd.push({{ id: s.id || '1分足', name: '1分足', data: s.data }});
             }}
+          }} else if (s.name === '疑似CVD' && Array.isArray(s.data)) {{
+            for (var cIdx = s.data.length - 1; cIdx >= 0; cIdx--) {{
+              if (s.data[cIdx] !== null && s.data[cIdx] !== undefined) {{
+                s.data[cIdx] = Number((Number(s.data[cIdx]) + liveCvdDelta).toFixed(2));
+                liveCvdDelta = 0.0;
+                break;
+              }}
+            }}
+            upd.push({{ id: s.id || '疑似CVD', name: '疑似CVD', data: s.data }});
           }}
         }}
         if (upd.length > 0) chart.setOption({{ series: upd }}, {{ notMerge: false, lazyUpdate: true }});
@@ -635,11 +679,93 @@ def _render_crypto_echarts(
     components.html(html_code, height=height + 2)
 
 # =========================================================================
-# 4. 暗号資産 24時間軌道エンジン（UTC 0:00＝JST 9:00 日足基準・k-NN・3分岐）
+# 4. 1分足ズームデータ構築（株式版と完全同一仕様）
 # =========================================================================
-def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame, btc_5m: pd.DataFrame, usdjpy: float, news_items: list, active_lab: dict = None) -> dict:
-    # UTC 00:00 〜 23:45（15分単位96スロットで24時間全体を軽快描画）
-    slots = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 15, 30, 45)]
+def _build_crypto_1m_zoom_payload(df_1m: pd.DataFrame) -> dict:
+    if df_1m is None or df_1m.empty or len(df_1m) < 12:
+        return {"valid": False}
+    try:
+        sub_w = df_1m.tail(90).copy()
+        n_w = len(sub_w)
+        ca = sub_w["Close"].values.astype(float)
+        oa = sub_w["Open"].values.astype(float)
+        ha = sub_w["High"].values.astype(float)
+        la = sub_w["Low"].values.astype(float)
+        va = np.maximum(sub_w["Volume"].values.astype(float), 0.0)
+
+        cpv, cv, ccvd = 0.0, 0.0, 0.0
+        vw_w, cvd_w = np.zeros(n_w), np.zeros(n_w)
+        for i in range(n_w):
+            cpv += ((ha[i] + la[i] + ca[i]) / 3.0) * va[i]
+            cv += va[i]
+            vw_w[i] = (cpv / cv) if cv > 0 else ca[i]
+            hls = ha[i] - la[i]
+            clv = (((ca[i] - la[i]) - (ha[i] - ca[i])) / hls) if hls > 1e-8 else (1.0 if ca[i] >= oa[i] else -1.0)
+            ccvd += clv * va[i]
+            cvd_w[i] = ccvd
+
+        s_cl = pd.Series(ca)
+        e9_w = s_cl.ewm(span=9, adjust=False).mean().values
+        e20_w = s_cl.ewm(span=20, adjust=False).mean().values
+
+        last_ts = pd.Timestamp(sub_w.index[-1])
+        all_times = sub_w.index.strftime("%H:%M").tolist() + [(last_ts + datetime.timedelta(minutes=k)).strftime("%H:%M") for k in range(1, 11)]
+        n_tot = len(all_times)
+        ohlc = [[round(float(oa[i]), 6), round(float(ca[i]), 6), round(float(la[i]), 6), round(float(ha[i]), 6)] for i in range(n_w)] + [["-", "-", "-", "-"]] * 10
+        vbars = [{"value": round(float(va[i]), 2), "itemStyle": {"color": "rgba(16,185,129,.58)" if ca[i] >= oa[i] else "rgba(239,68,68,.58)"}} for i in range(n_w)] + [{"value": 0, "itemStyle": {"color": "transparent"}}] * 10
+
+        anchor_px = float(ca[-1])
+        sig_1m = float(np.clip(np.std(np.diff(ca[-25:]) / np.maximum(ca[-25:-1], 1e-8)) if len(ca) >= 5 else 0.0012, 0.0005, 0.008))
+        vw_gap = (anchor_px - float(vw_w[-1])) / max(float(vw_w[-1]), 1e-8)
+        e_gap = (float(e9_w[-1]) - float(e20_w[-1])) / max(float(e20_w[-1]), 1e-8)
+        sc_u = float(np.clip(vw_gap * 110.0 + e_gap * 140.0, -0.8, 1.6))
+        sc_d = float(np.clip(-vw_gap * 110.0 - e_gap * 140.0, -0.8, 1.6))
+        exps = np.exp(np.array([sc_u, 0.25, sc_d]) - max(sc_u, 0.25, sc_d))
+        probs = (exps / np.sum(exps)) * 100.0
+        p_up = int(np.clip(round(float(probs[0])), 4, 92))
+        p_dn = int(np.clip(round(float(probs[2])), 4, 92))
+        p_fl = max(2, 100 - p_up - p_dn)
+
+        up_p, fl_p, dn_p = [None] * n_tot, [None] * n_tot, [None] * n_tot
+        li = n_w - 1
+        up_p[li] = fl_p[li] = dn_p[li] = round(anchor_px, 6)
+        vw_l = float(vw_w[-1])
+        for k in range(1, 11):
+            ss = sig_1m * math.sqrt(k)
+            up_p[li + k] = round(anchor_px * (1.0 + ss * 1.15), 6)
+            fl_p[li + k] = round(anchor_px + (0.5 * (anchor_px + vw_l) - anchor_px) * (k / 10.0) * 0.45, 6)
+            dn_p[li + k] = round(max(anchor_px * (1.0 - ss * 1.15), anchor_px * 0.5), 6)
+
+        return {
+            "valid": True,
+            "times": all_times,
+            "ohlc": ohlc,
+            "ema9": [round(float(x), 6) for x in e9_w] + [None] * 10,
+            "ema20": [round(float(x), 6) for x in e20_w] + [None] * 10,
+            "vwap": [round(float(x), 6) for x in vw_w] + [None] * 10,
+            "vol_bars": vbars,
+            "cvd": [round(float(x), 2) for x in cvd_w] + [None] * 10,
+            "last_ema9": float(e9_w[-1]),
+            "last_ema20": float(e20_w[-1]),
+            "p_up": p_up,
+            "p_flat": p_fl,
+            "p_down": p_dn,
+            "up_path": up_p,
+            "flat_path": fl_p,
+            "down_path": dn_p,
+        }
+    except Exception:
+        return {"valid": False}
+
+# =========================================================================
+# 5. 暗号資産 24時間軌道エンジン（15分足600本分位点ファン・終盤3分岐保証・Asia High/Low・清算マグネット）
+# =========================================================================
+def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame, df_15m: pd.DataFrame, btc_5m: pd.DataFrame, deriv: dict, news_items: list, active_lab: dict = None) -> dict:
+    # UTC 00:00 〜 23:45（96スロット）＋ 翌UTC 00:00〜00:45（3スロット延長で終盤でも3分岐ラベルを保証）
+    base_slots = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 15, 30, 45)]
+    ext_slots = ["+00:00", "+00:15", "+00:30"]
+    slots = base_slots + ext_slots
+    n_base = len(base_slots)
     n_slots = len(slots)
     utc_now = now_utc()
     today_utc_str = utc_now.strftime("%Y-%m-%d")
@@ -647,18 +773,25 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
     curr_px = float(df_5m["Close"].iloc[-1]) if (df_5m is not None and not df_5m.empty) else float(df_1d["Close"].iloc[-1])
     prev_px = float(df_1d["Close"].iloc[-2]) if (df_1d is not None and len(df_1d) >= 2) else curr_px
 
-    # 当日（UTC基準）の実測値・VWAP・CVDを15分スロットへ集約
+    # 当日（UTC基準）の実測値・VWAP・CVD・Asia High/Low（UTC 00:00-06:00）
     actual_map, vwap_map, vwap_p1_map, vwap_m1_map, cvd_map, vol_map, dir_map = {}, {}, {}, {}, {}, {}, {}
-    if df_5m is not None and not df_5m.empty:
-        tmp = df_5m.copy()
+    asia_high, asia_low = None, None
+    src_today = df_5m if (df_5m is not None and not df_5m.empty) else df_15m
+    if src_today is not None and not src_today.empty:
+        tmp = src_today.copy()
         tmp["_d"] = tmp.index.strftime("%Y-%m-%d")
         tmp["_slot"] = tmp.index.floor("15min").strftime("%H:%M")
         sub_td = tmp[tmp["_d"] == today_utc_str]
         if not sub_td.empty:
             prev_px = float(sub_td["Open"].iloc[0])
+            asia_sub = sub_td[sub_td.index.hour < 6]
+            if not asia_sub.empty:
+                asia_high = round(float(asia_sub["High"].max()), 6)
+                asia_low = round(float(asia_sub["Low"].min()), 6)
+
             cpv, cpv2, cv, ccvd = 0.0, 0.0, 0.0, 0.0
             for sl_k, grp in sub_td.groupby("_slot", sort=True):
-                if sl_k not in slots:
+                if sl_k not in base_slots:
                     continue
                 op_s = float(grp["Open"].iloc[0])
                 hi_s = float(grp["High"].max())
@@ -692,39 +825,66 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
     has_actual = bool(actual_map)
     last_act_idx = max([i for i, v in enumerate(actual_arr) if v is not None], default=-1)
 
-    # 過去日の時間帯別平均軌道とボラティリティ
+    # 過去6〜7日分の15分足から時間帯別平均軌道と分位点(q10, q25, q75, q90)を算出
     slot_means = np.zeros(n_slots)
     slot_stds = np.full(n_slots, 0.008)
+    slot_q10 = np.full(n_slots, -0.012)
+    slot_q25 = np.full(n_slots, -0.006)
+    slot_q75 = np.full(n_slots, 0.006)
+    slot_q90 = np.full(n_slots, 0.012)
     slot_vols = np.zeros(n_slots)
-    if df_5m is not None and not df_5m.empty:
-        tmp_h = df_5m.copy()
+
+    hist_src = df_15m if (df_15m is not None and len(df_15m) >= 96) else df_5m
+    if hist_src is not None and not hist_src.empty:
+        tmp_h = hist_src.copy()
         tmp_h["_d"] = tmp_h.index.strftime("%Y-%m-%d")
         tmp_h["_slot"] = tmp_h.index.floor("15min").strftime("%H:%M")
         rmaps, vmaps = [], []
         for ds, sub in tmp_h.groupby("_d"):
-            if ds == today_utc_str or len(sub) < 20:
+            if ds == today_utc_str or len(sub) < 16:
                 continue
             op_d = float(sub["Open"].iloc[0])
             if op_d <= 0:
                 continue
             rm, vm = {}, {}
             for sl_k, grp in sub.groupby("_slot"):
-                if sl_k in slots:
+                if sl_k in base_slots:
                     rm[sl_k] = (float(grp["Close"].iloc[-1]) - op_d) / op_d
                     vm[sl_k] = float(grp["Volume"].sum())
             if rm:
                 rmaps.append(rm)
                 vmaps.append(vm)
-        for i, sl in enumerate(slots):
+
+        for i, sl in enumerate(base_slots):
             vals = [rm[sl] for rm in rmaps if sl in rm]
             vols = [vm[sl] for vm in vmaps if sl in vm]
-            if len(vals) >= 3:
-                slot_means[i] = float(np.median(vals))
-                slot_stds[i] = max(float(np.std(vals)), 0.005)
+            if len(vals) >= 2:
+                arr_v = np.array(vals, dtype=float)
+                m_v = float(np.median(arr_v))
+                s_v = max(float(np.std(arr_v)), 0.005)
+                slot_means[i] = m_v
+                slot_stds[i] = s_v
+                slot_q10[i] = min(float(np.percentile(arr_v, 10)), m_v - s_v * 1.15)
+                slot_q25[i] = min(float(np.percentile(arr_v, 25)), m_v - s_v * 0.55)
+                slot_q75[i] = max(float(np.percentile(arr_v, 75)), m_v + s_v * 0.55)
+                slot_q90[i] = max(float(np.percentile(arr_v, 90)), m_v + s_v * 1.15)
+            else:
+                sf = 0.005 + 0.016 * math.sqrt((i + 1) / n_base)
+                slot_stds[i] = sf
+                slot_q10[i], slot_q25[i], slot_q75[i], slot_q90[i] = -1.28 * sf, -0.67 * sf, 0.67 * sf, 1.28 * sf
             if vols:
                 slot_vols[i] = float(np.mean(vols))
 
-    # ニュース・LABバイアス
+        # 延長3スロット（翌UTC 00:00〜00:30）を補間
+        for k_ext in range(n_base, n_slots):
+            slot_means[k_ext] = slot_means[n_base - 1]
+            slot_stds[k_ext] = slot_stds[n_base - 1] * 1.03
+            slot_q10[k_ext] = slot_q10[n_base - 1] * 1.03
+            slot_q25[k_ext] = slot_q25[n_base - 1] * 1.03
+            slot_q75[k_ext] = slot_q75[n_base - 1] * 1.03
+            slot_q90[k_ext] = slot_q90[n_base - 1] * 1.03
+
+    # ニュース・LAB・FundingRateバイアス統合
     pos_n = sum(1 for n in news_items if n.get("sent") == "POS")
     neg_n = sum(1 for n in news_items if n.get("sent") == "NEG")
     news_bias = float(np.clip((pos_n - neg_n) * 0.003, -0.015, 0.015))
@@ -732,24 +892,27 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
     if isinstance(active_lab, dict) and active_lab:
         exp_v = float(active_lab.get("expect_pct", 50.0) or 50.0)
         lab_bias = float(np.clip((exp_v - 50.0) / 40.0 * 0.012, -0.01, 0.015))
+    fr_bias = float(deriv.get("bias_adj", 0.0)) if isinstance(deriv, dict) else 0.0
 
-    drift_total = news_bias + lab_bias
+    drift_total = news_bias + lab_bias + fr_bias
     est_open = prev_px
 
-    # 朝ロック（UTC 0:00＝JST 9:00基準）予測曲線
-    locked_p50, locked_p85, locked_p15, locked_bdiff = [], [], [], []
+    # 朝ロック予測曲線（分位点ファン含む）
+    locked_p50, locked_p85, locked_p15, locked_bdiff, locked_p32, locked_bdiff_in = ([] for _ in range(6))
     for i in range(n_slots):
-        frac = i / max(n_slots - 1, 1)
+        frac = min(i / max(n_base - 1, 1), 1.0)
         mid = est_open * (1.0 + float(slot_means[i]) + drift_total * frac)
-        band = est_open * float(slot_stds[i]) * 1.15
-        hi = mid + band
-        lo = max(mid - band, est_open * 0.5)
+        hi = mid + est_open * max(float(slot_q90[i] - slot_means[i]), float(slot_stds[i]) * 0.9)
+        lo = max(mid - est_open * max(float(slot_means[i] - slot_q10[i]), float(slot_stds[i]) * 0.9), est_open * 0.5)
+        hi_i = mid + est_open * max(float(slot_q75[i] - slot_means[i]), float(slot_stds[i]) * 0.45)
+        lo_i = max(mid - est_open * max(float(slot_means[i] - slot_q25[i]), float(slot_stds[i]) * 0.45), est_open * 0.5)
         locked_p50.append(round(mid, 6))
         locked_p85.append(round(hi, 6))
         locked_p15.append(round(lo, 6))
         locked_bdiff.append(round(hi - lo, 6))
+        locked_p32.append(round(lo_i, 6))
+        locked_bdiff_in.append(round(hi_i - lo_i, 6))
 
-    # DB台帳から当日のロック予測があれば復元、なければ保存
     ledger = db_get(CRYPTO_LEDGER_KEY, {})
     if not isinstance(ledger, dict):
         ledger = {}
@@ -760,20 +923,21 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
         locked_p85 = saved_td["p85"]
         locked_p15 = saved_td["p15"]
         locked_bdiff = saved_td["bdiff"]
-        is_locked = True
+        locked_p32 = saved_td.get("p32", locked_p32)
+        locked_bdiff_in = saved_td.get("bdiff_in", locked_bdiff_in)
     else:
         sym_hist[today_utc_str] = {
             "p50": locked_p50, "p85": locked_p85, "p15": locked_p15, "bdiff": locked_bdiff,
+            "p32": locked_p32, "bdiff_in": locked_bdiff_in,
             "locked_at": now_jst().strftime("%Y-%m-%d %H:%M:%S")
         }
         for old_k in sorted(sym_hist.keys())[:-10]:
             del sym_hist[old_k]
         ledger[sym] = sym_hist
         db_set(CRYPTO_LEDGER_KEY, ledger)
-        is_locked = True
 
-    # ライブ修正軌道
-    live_p50, live_p85, live_p15, live_bdiff = [None] * n_slots, [None] * n_slots, [None] * n_slots, [None] * n_slots
+    # ライブ修正軌道（分位点ファン含む）
+    live_p50, live_p85, live_p15, live_bdiff, live_p32, live_bdiff_in = ([None] * n_slots for _ in range(6))
     mom_1h = 0.0
     if has_actual and last_act_idx >= 0:
         apx = float(actual_arr[last_act_idx])
@@ -787,25 +951,31 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
             rf = (i - last_act_idx) / rem_slots
             rel_move = (float(slot_means[i]) - float(slot_means[last_act_idx])) + (drift_total * 0.5 + vw_bias) * rf
             mid = apx * (1.0 + rel_move)
-            band = apx * max(float(slot_stds[i]) * math.sqrt(max(rf, 0.05)), 0.003)
-            hi = mid + band
-            lo = max(mid - band, apx * 0.5)
+            scale_f = math.sqrt(max(rf, 0.04))
+            ub = apx * max(float(slot_q90[i] - slot_means[i]) * scale_f, float(slot_stds[i]) * scale_f * 0.85, 0.0025)
+            db = apx * max(float(slot_means[i] - slot_q10[i]) * scale_f, float(slot_stds[i]) * scale_f * 0.85, 0.0025)
+            hi = mid + ub
+            lo = max(mid - db, apx * 0.5)
+            hi_i = mid + ub * 0.52
+            lo_i = max(mid - db * 0.52, apx * 0.5)
             live_p50[i] = round(mid, 6)
             live_p85[i] = round(hi, 6)
             live_p15[i] = round(lo, 6)
             live_bdiff[i] = round(hi - lo, 6)
+            live_p32[i] = round(lo_i, 6)
+            live_bdiff_in[i] = round(hi_i - lo_i, 6)
     else:
-        live_p50, live_p85, live_p15, live_bdiff = locked_p50, locked_p85, locked_p15, locked_bdiff
+        live_p50, live_p85, live_p15, live_bdiff, live_p32, live_bdiff_in = locked_p50, locked_p85, locked_p15, locked_bdiff, locked_p32, locked_bdiff_in
 
-    # 短期1時間（4スロット）3分岐軌道
+    # 短期90分（6スロット）3分岐軌道（延長3スロットにより終盤でも必ず描画）
     up_path, flat_path, down_path = [None] * n_slots, [None] * n_slots, [None] * n_slots
     p_up, p_flat, p_down = 34, 33, 33
     if has_actual and last_act_idx >= 0:
         apx = float(actual_arr[last_act_idx])
         cur_vw = float(vwap_arr[last_act_idx] or apx)
         vw_g = (apx - cur_vw) / max(cur_vw, 1e-8)
-        lu = float(np.clip(vw_g * 65.0 + mom_1h * 80.0 + news_bias * 40.0, -0.8, 1.5))
-        ld = float(np.clip(-vw_g * 65.0 - mom_1h * 80.0 - news_bias * 40.0, -0.8, 1.5))
+        lu = float(np.clip(vw_g * 65.0 + mom_1h * 80.0 + (news_bias + fr_bias) * 45.0, -0.8, 1.6))
+        ld = float(np.clip(-vw_g * 65.0 - mom_1h * 80.0 - (news_bias + fr_bias) * 45.0, -0.8, 1.6))
         lf = 0.25
         exps = np.exp(np.array([lu, lf, ld]) - max(lu, lf, ld))
         probs = (exps / np.sum(exps)) * 100.0
@@ -816,24 +986,34 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
         horizon = min(6, n_slots - 1 - last_act_idx)
         if horizon >= 1:
             up_path[last_act_idx] = flat_path[last_act_idx] = down_path[last_act_idx] = round(apx, 6)
-            step_s = max(float(slot_stds[last_act_idx]) * 0.35, 0.0025)
+            step_s = max(float(slot_stds[last_act_idx]) * 0.35, 0.0028)
             for k in range(1, horizon + 1):
                 idx = last_act_idx + k
                 up_path[idx] = round(apx * (1.0 + step_s * math.sqrt(k) * 1.15), 6)
                 flat_path[idx] = round(apx + (cur_vw - apx) * 0.35 * (k / horizon), 6)
                 down_path[idx] = round(max(apx * (1.0 - step_s * math.sqrt(k) * 1.15), apx * 0.5), 6)
 
-    valid_live_idx = [i for i, v in enumerate(live_p50) if v is not None]
-    imin_lv = min(valid_live_idx, key=lambda i: live_p50[i]) if valid_live_idx else int(np.argmin(locked_p50))
-    imax_lv = max(valid_live_idx, key=lambda i: live_p50[i]) if valid_live_idx else int(np.argmax(locked_p50))
-    est_close_px = float(live_p50[valid_live_idx[-1]]) if valid_live_idx else float(locked_p50[-1])
+    # 魔改造②：清算マグネット帯（Liquidation Magnet Zone：50x=2%幅 / 25x=4%幅の清算集中帯）
+    liq_zones = []
+    if src_today is not None and not src_today.empty:
+        recent_bars = src_today.tail(96)
+        swing_hi = float(recent_bars["High"].max())
+        swing_lo = float(recent_bars["Low"].min())
+        if swing_hi > 0:
+            liq_zones.append({"name": "🧲 50xショート清算帯", "lo": round(swing_hi * 1.015, 6), "hi": round(swing_hi * 1.025, 6), "dir": "UP"})
+        if swing_lo > 0:
+            liq_zones.append({"name": "🧲 50xロング清算狩り帯", "lo": round(swing_lo * 0.975, 6), "hi": round(swing_lo * 0.985, 6), "dir": "DOWN"})
+
+    valid_live_idx = [i for i in range(n_base) if live_p50[i] is not None]
+    imin_lv = min(valid_live_idx, key=lambda i: live_p50[i]) if valid_live_idx else int(np.argmin(locked_p50[:n_base]))
+    imax_lv = max(valid_live_idx, key=lambda i: live_p50[i]) if valid_live_idx else int(np.argmax(locked_p50[:n_base]))
+    est_close_px = float(live_p50[valid_live_idx[-1]]) if valid_live_idx else float(locked_p50[n_base - 1])
     est_close_chg = round((est_close_px - prev_px) / max(prev_px, 1e-8) * 100.0, 2)
 
-    rem_frac = max(1.0 - (last_act_idx / max(n_slots - 1, 1)), 0.05) if last_act_idx >= 0 else 1.0
-    rem_sigma_pct = max(float(np.mean(slot_stds)) * math.sqrt(rem_frac) * 1.35, 0.005)
+    rem_frac = max(1.0 - (last_act_idx / max(n_base - 1, 1)), 0.05) if last_act_idx >= 0 else 1.0
+    rem_sigma_pct = max(float(np.mean(slot_stds[:n_base])) * math.sqrt(rem_frac) * 1.35, 0.005)
     rem_drift_pct = (est_close_px - curr_px) / max(curr_px, 1e-8)
 
-    # BTC連動β（直近5分足リターン相関）
     btc_beta, btc_corr, btc_lag_pct = 1.0, 0.7, 0.0
     if sym != "BTC" and btc_5m is not None and not btc_5m.empty and df_5m is not None and not df_5m.empty:
         try:
@@ -853,7 +1033,6 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
     return {
         "slots": slots,
         "today_utc": today_utc_str,
-        "is_locked": is_locked,
         "has_actual": has_actual,
         "last_act_idx": last_act_idx,
         "curr_px": curr_px,
@@ -870,10 +1049,14 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
         "locked_p85": locked_p85,
         "locked_p15": locked_p15,
         "locked_bdiff": locked_bdiff,
+        "locked_p32": locked_p32,
+        "locked_bdiff_in": locked_bdiff_in,
         "live_p50": live_p50,
         "live_p85": live_p85,
         "live_p15": live_p15,
         "live_bdiff": live_bdiff,
+        "live_p32": live_p32,
+        "live_bdiff_in": live_bdiff_in,
         "est_open_px": round(est_open, 6),
         "est_close_px": round(est_close_px, 6),
         "est_close_chg": est_close_chg,
@@ -882,9 +1065,9 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
         "peak_time": slots[imax_lv],
         "peak_px": round(float(live_p50[imax_lv]), 6),
         "bull_trig": round(max(live_p85[valid_live_idx[min(2, len(valid_live_idx)-1)]] if valid_live_idx else locked_p85[2], curr_px * 1.003), 6),
-        "bull_target": round(max([v for v in live_p85 if v is not None] or locked_p85), 6),
+        "bull_target": round(max([v for v in live_p85[:n_base] if v is not None] or locked_p85[:n_base]), 6),
         "bear_trig": round(min(live_p15[valid_live_idx[min(2, len(valid_live_idx)-1)]] if valid_live_idx else locked_p15[2], curr_px * 0.997), 6),
-        "bear_target": round(min([v for v in live_p15 if v is not None] or locked_p15), 6),
+        "bear_target": round(min([v for v in live_p15[:n_base] if v is not None] or locked_p15[:n_base]), 6),
         "short_3way": {"p_up": p_up, "p_flat": p_flat, "p_down": p_down, "up_path": up_path, "flat_path": flat_path, "down_path": down_path},
         "rem_sigma_pct": rem_sigma_pct,
         "rem_drift_pct": rem_drift_pct,
@@ -892,10 +1075,13 @@ def _build_crypto_trajectory(sym: str, df_1d: pd.DataFrame, df_5m: pd.DataFrame,
         "btc_beta": btc_beta,
         "btc_corr": btc_corr,
         "btc_lag_pct": btc_lag_pct,
+        "asia_high": asia_high,
+        "asia_low": asia_low,
+        "liq_zones": liq_zones,
     }
 
 # =========================================================================
-# 5. メイン描画関数（CRYPTO DEEP DIVE）
+# 6. メイン描画関数（CRYPTO DEEP DIVE v2.0 魔改造完全版）
 # =========================================================================
 def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "デイトレード"):
     _inject_crypto_dd_css()
@@ -905,18 +1091,18 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
     h1, h2, h3 = st.columns([2.25, 0.85, 0.90])
     h1.markdown(
         '<div class="dd-cmd-header">'
-        '<div class="dd-cmd-title">CRYPTO DEEP DIVE<span>v1.0</span></div>'
-        '<div class="dd-cmd-sub">OKX公開WS直結・非破壊15sパッチ・500本MC確率・現物HUD</div>'
+        '<div class="dd-cmd-title">CRYPTO DEEP DIVE<span>v2.0</span></div>'
+        '<div class="dd-cmd-sub">OKX/Bybit二重WS・リアル約定CVD・清算マグネット・3分岐%</div>'
         '</div>',
         unsafe_allow_html=True
     )
     with h2:
         with (st.popover("操作ガイド", use_container_width=True) if hasattr(st, "popover") else st.expander("操作ガイド")):
             st.markdown(
-                '<div class="dd-guide-box"><b>CRYPTO DEEP DIVE 操作ガイド</b><br>'
-                '1. <b>APIキー不要の公開WebSocket:</b> チャート右上のWSバッジが緑点灯すると、取引所から1秒未満のティックが自動流入します。<br>'
-                '2. <b>UTC 0:00（JST 9:00）朝ロック検証:</b> 24時間相場の日足切替を基準に予測バンドを自動固定し、当日の実測値と答え合わせできます。<br>'
-                '3. <b>保有ポジション管理HUD:</b> 「執行」タブで取得単価と保有数量を入力すると、日本円換算の含み損益・R倍数・トレーリングSLをリアルタイム追跡します。</div>',
+                '<div class="dd-guide-box"><b>CRYPTO DEEP DIVE v2.0 魔改造ガイド</b><br>'
+                '1. <b>リアル約定CVD ＆ クジラ通知:</b> OKX/Bybit公開WSの成行約定からリアルCVDを加算し、$50k超（BTC/ETHは$200k超）のクジラ約定をHUD通知します。<br>'
+                '2. <b>清算マグネット帯（🧲）:</b> レバレッジ50xの強制清算が集中する価格帯を自動可視化。下ヒゲ狩り後の押し目反発狙いに最適です。<br>'
+                '3. <b>3大セッション背景 ＆ Asia High/Low:</b> アジア(UTC 0-6)・ロンドン(UTC 6-13)・NY(UTC 13-20)の背景帯とアジア高安ラインを表示します。</div>',
                 unsafe_allow_html=True
             )
     if h3.button("LABへ戻る", key="cdd_back_btn", use_container_width=True, type="secondary"):
@@ -941,25 +1127,31 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
     st.session_state[frag_run_key] = 0
 
     def _compute_snap() -> dict:
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            f_5m = ex.submit(fetch_crypto_5m_cached, sym, 450)
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            f_5m = ex.submit(fetch_crypto_5m_cached, sym, 350)
+            f_15m = ex.submit(fetch_crypto_15m_cached, sym, 650)
+            f_1m = ex.submit(fetch_crypto_1m_cached, sym, 120)
             f_1d = ex.submit(fetch_crypto_1d_cached, sym, 250)
             f_btc = ex.submit(fetch_crypto_5m_cached, "BTC", 200) if sym != "BTC" else None
+            f_drv = ex.submit(fetch_crypto_derivatives_metrics, sym)
             f_news = ex.submit(fetch_crypto_news_feed, sym)
             df_5m = f_5m.result()
+            df_15m = f_15m.result()
+            df_1m = f_1m.result()
             df_1d = f_1d.result()
             btc_5m = f_btc.result() if f_btc else df_5m
+            deriv = f_drv.result()
             news_items = f_news.result()
 
         if df_1d is None or df_1d.empty:
             return {"valid": False}
 
-        traj = _build_crypto_trajectory(sym, df_1d, df_5m, btc_5m, usdjpy, news_items, active_lab)
+        traj = _build_crypto_trajectory(sym, df_1d, df_5m, df_15m, btc_5m, deriv, news_items, active_lab)
+        z1_pay = _build_crypto_1m_zoom_payload(df_1m)
         curr_px = float(traj["curr_px"])
         prev_px = float(traj["prev_px"])
         chg_pct = (curr_px - prev_px) / max(prev_px, 1e-8) * 100.0
 
-        # LAB連携または軌道基準のTP/SL
         l_tp = float(active_lab.get("raw_tp", 0.0) or 0.0) if active_lab else 0.0
         l_sl = float(active_lab.get("raw_sl", 0.0) or 0.0) if active_lab else 0.0
         l_ent = float(active_lab.get("raw_vwap", curr_px) or curr_px) if active_lab else traj["dip_px"]
@@ -989,12 +1181,12 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
 
         return {
             "valid": True,
-            "df_5m": df_5m,
             "df_1d": df_1d,
+            "deriv": deriv,
             "news_items": news_items,
             "traj": traj,
+            "z1_pay": z1_pay,
             "curr_px": curr_px,
-            "prev_px": prev_px,
             "chg_pct": chg_pct,
             "ent_ref": ent_ref,
             "half_r_ref": half_r_ref,
@@ -1006,10 +1198,12 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
 
     snap = _compute_snap()
     if not snap.get("valid"):
-        st.error(f"❌ シンボル `{sym}` の市場データを取得できませんでした。ティッカー名（例: BTC, ETH, SOL, SUI, DOGE）を確認してください。")
+        st.error(f"❌ シンボル `{sym}` の市場データを取得できませんでした。")
         return
 
     traj = snap["traj"]
+    z1_pay = snap["z1_pay"]
+    deriv = snap["deriv"]
     curr_px = snap["curr_px"]
     chg_pct = snap["chg_pct"]
     evp = snap["ev"]
@@ -1018,18 +1212,27 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
 
     _render_live_clock(sync_interval=15, active=auto_sync)
     st.markdown(
-        f'<div class="dd-ws-badge"><span>● <b>OKX 公開WebSocket 直結</b> ({sym}-USDT / APIキー不要)</span>'
+        f'<div class="dd-ws-badge"><span>● <b>OKX/Bybit 二重公開WS直結</b> ({sym}-USDT / リアル約定CVD＆クジラ監視)</span>'
         f'<span style="color:#94a3b8;font-size:8.8px;">USD/JPY: ¥{usdjpy:.2f} ({usdjpy_diff:+.2f}%)</span></div>',
         unsafe_allow_html=True
     )
 
-    # マクロ＆クリプト指標リボン
+    # マクロ＆FR/OIリボン
     fng_col = "#10b981" if fng["value"] >= 55 else ("#ef4444" if fng["value"] <= 35 else "#fde047")
     btc_col = "#10b981" if traj["btc_lag_pct"] >= 0 else "#ef4444"
+    fr_chip = ""
+    if deriv.get("valid"):
+        fr_v = deriv["funding_rate_pct"]
+        oi_m = deriv["oi_usd"] / 1_000_000.0
+        fr_chip = (
+            f'<div class="dd-macro-chip"><span style="color:#64748b;">FundingRate</span><span style="color:{deriv["edge_color"]};font-weight:800;">{fr_v:+.4f}%</span></div>'
+            f'<div class="dd-macro-chip"><span style="color:#64748b;">OI建玉</span><span style="color:#c084fc;font-weight:800;">${oi_m:,.1f}M</span></div>'
+        )
+
     st.markdown(
         f'<div class="dd-macro-strip">'
+        f'{fr_chip}'
         f'<div class="dd-macro-chip"><span style="color:#64748b;">Fear&Greed</span><span style="color:{fng_col};font-weight:800;">{fng["value"]} ({html.escape(fng["label"])})</span></div>'
-        f'<div class="dd-macro-chip"><span style="color:#64748b;">USD/JPY</span><span style="color:#e2e8f0;font-weight:800;">¥{usdjpy:.2f} ({usdjpy_diff:+.2f}%)</span></div>'
         f'<div class="dd-macro-chip"><span style="color:#64748b;">対BTC相関/β</span><span style="color:#38bdf8;font-weight:800;">r={traj["btc_corr"]} / β={traj["btc_beta"]}</span></div>'
         f'<div class="dd-macro-chip"><span style="color:#64748b;">対BTC出遅れ差</span><span style="color:{btc_col};font-weight:800;">{traj["btc_lag_pct"]:+.2f}%</span></div>'
         f'</div>',
@@ -1075,6 +1278,7 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
     st.markdown('</div>', unsafe_allow_html=True)
 
     ent_ref, half_r_ref, tp_ref, sl_ref = snap["ent_ref"], snap["half_r_ref"], snap["tp_ref"], snap["sl_ref"]
+    pos_ctx = {"active": False}
 
     if sel_dock == "執行":
         st.markdown(
@@ -1112,9 +1316,7 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
             unsafe_allow_html=True
         )
 
-        # 保有ポジション管理HUD（現物LONG専用・円換算損益）
         pos_active = st.toggle("保有現物ポジション管理HUD", key=f"cdd_pos_act_{sym}", value=False)
-        pos_ctx = {"active": False}
         if pos_active:
             pc1, pc2, pc3 = st.columns([1.2, 1.2, 1.2])
             p_ent = pc1.number_input("取得単価(USDT)", min_value=0.000001, value=float(curr_px), format="%.4f", key=f"cdd_pent_{sym}")
@@ -1138,6 +1340,12 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
             f'<div class="dd-canary-banner"><b>🕒 {html.escape(sess["label"])}</b><br>{html.escape(sess["advice"])}</div>',
             unsafe_allow_html=True
         )
+        if deriv.get("valid"):
+            st.markdown(
+                f'<div class="dd-canary-banner{" bear" if deriv["funding_rate_pct"] >= 0.05 else ""}">'
+                f'<b>📊 先物需給エッジ（{html.escape(deriv["source"])} / OI ${deriv["oi_usd"]/1e6:,.1f}M）:</b><br>{html.escape(deriv["edge_label"])}</div>',
+                unsafe_allow_html=True
+            )
         if sym != "BTC" and abs(traj["btc_lag_pct"]) >= 0.4:
             is_bull_lag = traj["btc_lag_pct"] > 0
             st.markdown(
@@ -1173,63 +1381,154 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
         )
     st.markdown('</div>', unsafe_allow_html=True)
 
-    # メインECharts（24時間UTC15分足軌道 ＋ 下段出来高＆CVD）
-    s3w = traj["short_3way"]
-    ml_data = [
-        {"yAxis": round(tp_ref, 6), "lineStyle": {"color": "#10b981", "type": "dashed", "width": 1.3}, "label": {"formatter": f"TP {fmt_usdt(tp_ref)}", "color": "#6ee7b7", "fontSize": 8.5, "position": "insideStartTop"}},
-        {"yAxis": round(sl_ref, 6), "lineStyle": {"color": "#ef4444", "type": "dashed", "width": 1.3}, "label": {"formatter": f"SL {fmt_usdt(sl_ref)}", "color": "#fca5a5", "fontSize": 8.5, "position": "insideStartBottom"}},
-    ]
-    series_list = [
-        {"id": "当日実測", "name": "当日実測", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": traj["actual"], "itemStyle": {"color": "#ffffff"}, "lineStyle": {"color": "#ffffff", "width": 2.3}, "showSymbol": False, "z": 14},
-        {"id": "ライブ修正", "name": "ライブ修正", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": traj["live_p50"], "itemStyle": {"color": "#38bdf8"}, "lineStyle": {"color": "#38bdf8", "width": 2.0}, "smooth": 0.15, "showSymbol": False, "markLine": {"symbol": ["none", "none"], "data": ml_data}, "z": 10},
-        {"id": "朝ロック", "name": "朝ロック", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": traj["locked_p50"], "itemStyle": {"color": "#c084fc"}, "lineStyle": {"color": "#c084fc", "width": 1.5, "type": "dashed"}, "smooth": 0.15, "showSymbol": False, "z": 8},
-        {"id": "VWAP", "name": "VWAP", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": traj["vwap"], "itemStyle": {"color": "#fbbf24"}, "lineStyle": {"color": "#fbbf24", "width": 1.3, "type": "dotted"}, "showSymbol": False, "z": 6},
-        {"id": "上昇分岐", "name": "上昇分岐", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": s3w["up_path"], "itemStyle": {"color": "#10b981"}, "lineStyle": {"color": "#10b981", "width": 1.7, "type": "dashed"}, "showSymbol": False, "endLabel": {"show": True, "formatter": f"▲ {s3w['p_up']}%", "color": "#6ee7b7", "fontSize": 9.5, "fontWeight": "bold"}, "z": 11},
-        {"id": "横ばい分岐", "name": "横ばい分岐", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": s3w["flat_path"], "itemStyle": {"color": "#94a3b8"}, "lineStyle": {"color": "#94a3b8", "width": 1.5, "type": "dotted"}, "showSymbol": False, "endLabel": {"show": True, "formatter": f"▶ {s3w['p_flat']}%", "color": "#cbd5e1", "fontSize": 9.5}, "z": 10},
-        {"id": "下落分岐", "name": "下落分岐", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": s3w["down_path"], "itemStyle": {"color": "#ef4444"}, "lineStyle": {"color": "#ef4444", "width": 1.7, "type": "dashed"}, "showSymbol": False, "endLabel": {"show": True, "formatter": f"▼ {s3w['p_down']}%", "color": "#fca5a5", "fontSize": 9.5, "fontWeight": "bold"}, "z": 11},
-        {"id": "当日出来高", "name": "当日出来高", "type": "bar", "xAxisIndex": 1, "yAxisIndex": 1, "data": [{"value": 0, "itemStyle": {"color": "transparent"}} if v is None else {"value": v, "itemStyle": {"color": "rgba(16,185,129,.52)" if d > 0 else "rgba(239,68,68,.52)"}} for v, d in zip(traj["actual_vols"], traj["actual_dirs"])], "barMaxWidth": 4},
-        {"id": "疑似CVD", "name": "疑似CVD", "type": "line", "xAxisIndex": 1, "yAxisIndex": 2, "data": traj["cvd_arr"], "itemStyle": {"color": "#22d3ee"}, "lineStyle": {"color": "#22d3ee", "width": 1.6}, "areaStyle": {"color": "rgba(34,211,238,.10)"}, "showSymbol": False},
-    ]
+    # 表示足切替（15分足24h全体 / 1分足直近90分ズーム）
+    tf_c1, tf_c2 = st.columns([1.6, 2.4])
+    sel_tf = tf_c1.selectbox("表示足", ["15分足(24h全体)", "1分足(直近90分ズーム)"], label_visibility="collapsed", key=f"cdd_tf_{sym}")
+    show_liq_asia = tf_c2.toggle("🧲 清算帯・Asia高安表示", value=True, key=f"cdd_liq_{sym}")
 
     alert_ctx = {
-        "symbol": sym, "entry_lo": round(ent_ref * 0.997, 6), "entry_hi": round(ent_ref * 1.003, 6),
-        "half_r": half_r_ref, "tp": tp_ref, "sl": sl_ref
+        "symbol": sym,
+        "entry_lo": round(ent_ref * 0.997, 6),
+        "entry_hi": round(ent_ref * 1.003, 6),
+        "half_r": half_r_ref,
+        "tp": tp_ref,
+        "sl": sl_ref,
     }
-    _render_crypto_echarts(
-        {
-            "backgroundColor": "#050811",
-            "legend": {"data": ["当日実測", "ライブ修正", "朝ロック", "VWAP", "疑似CVD"], "textStyle": {"color": "#cbd5e1", "fontSize": 9.5}},
-            "axisPointer": {"link": [{"xAxisIndex": "all"}]},
-            "grid": [{"top": 38, "height": "57%", "left": 8, "right": 56, "containLabel": False}, {"top": "74%", "height": "18%", "left": 8, "right": 56, "containLabel": False}],
-            "xAxis": [
-                {"type": "category", "gridIndex": 0, "boundaryGap": False, "data": traj["slots"], "axisLabel": {"show": False}},
-                {"type": "category", "gridIndex": 1, "boundaryGap": False, "data": traj["slots"], "axisLabel": {"color": "#94a3b8", "fontSize": 9, "interval": "auto", "hideOverlap": True}},
-            ],
-            "yAxis": [
-                {"type": "value", "gridIndex": 0, "position": "right", "scale": True, "splitLine": {"lineStyle": {"color": "rgba(255,255,255,.04)"}}, "axisLabel": {"color": "#94a3b8", "fontSize": 9}},
-                {"type": "value", "gridIndex": 1, "show": False},
-                {"type": "value", "gridIndex": 1, "position": "right", "scale": True, "splitLine": {"show": False}, "axisLabel": {"color": "#22d3ee", "fontSize": 8}},
-            ],
-            "series": series_list,
-        },
-        height=420 if not pc_cockpit else 480,
-        chart_key=f"cdd_5m_{sym}",
-        ws_inst_id=f"{sym}-USDT",
-        is_1m_mode=False,
-        usdjpy=usdjpy,
-        pos_ctx=pos_ctx,
-        alert_ctx=alert_ctx,
-    )
 
-    st.markdown(
-        f'<div class="dd-3way-strip"><span style="color:#7dd3fc;font-weight:800;">短期90分3分岐:</span>'
-        f'<span><span style="color:#6ee7b7;font-weight:800;">▲上昇 {s3w["p_up"]}%</span> / '
-        f'<span style="color:#cbd5e1;font-weight:800;">▶横ばい {s3w["p_flat"]}%</span> / '
-        f'<span style="color:#fca5a5;font-weight:800;">▼下落 {s3w["p_down"]}%</span></span></div>',
-        unsafe_allow_html=True
-    )
+    use_1m = bool(sel_tf == "1分足(直近90分ズーム)" and z1_pay.get("valid"))
+    if use_1m:
+        z1 = z1_pay
+        ml_1m = [
+            {"yAxis": round(tp_ref, 6), "lineStyle": {"color": "#10b981", "type": "dashed", "width": 1.3}, "label": {"formatter": f"TP {fmt_usdt(tp_ref)}", "color": "#6ee7b7", "fontSize": 8.5, "position": "insideStartTop"}},
+            {"yAxis": round(sl_ref, 6), "lineStyle": {"color": "#ef4444", "type": "dashed", "width": 1.3}, "label": {"formatter": f"SL {fmt_usdt(sl_ref)}", "color": "#fca5a5", "fontSize": 8.5, "position": "insideStartBottom"}},
+        ]
+        s_1m = [
+            {"id": "1分足", "name": "1分足", "type": "candlestick", "xAxisIndex": 0, "yAxisIndex": 0, "data": z1["ohlc"], "itemStyle": {"color": "rgba(16,185,129,.78)", "color0": "rgba(239,68,68,.78)", "borderColor": "#10b981", "borderColor0": "#ef4444", "borderWidth": 1}, "z": 14},
+            {"id": "9EMA", "name": "9EMA", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": z1["ema9"], "itemStyle": {"color": "#38bdf8"}, "lineStyle": {"color": "#38bdf8", "width": 1.4}, "smooth": 0.12, "showSymbol": False, "connectNulls": True, "z": 7},
+            {"id": "20EMA", "name": "20EMA", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": z1["ema20"], "itemStyle": {"color": "#c084fc"}, "lineStyle": {"color": "#c084fc", "width": 1.4}, "smooth": 0.12, "showSymbol": False, "connectNulls": True, "z": 6},
+            {"id": "VWAP", "name": "VWAP", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": z1["vwap"], "itemStyle": {"color": "#fbbf24"}, "lineStyle": {"color": "#fbbf24", "width": 1.3, "type": "dotted"}, "showSymbol": False, "connectNulls": True, "markLine": {"symbol": ["none", "none"], "data": ml_1m}, "z": 6},
+            {"id": "上昇分岐", "name": "上昇分岐", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": z1["up_path"], "itemStyle": {"color": "#10b981"}, "lineStyle": {"color": "#10b981", "width": 1.8, "type": "dashed"}, "smooth": 0.15, "showSymbol": False, "connectNulls": True, "endLabel": {"show": True, "distance": 4, "formatter": f"▲ {z1['p_up']}%", "color": "#6ee7b7", "fontSize": 9.5, "fontWeight": "bold", "fontFamily": "JetBrains Mono"}, "z": 11},
+            {"id": "横ばい分岐", "name": "横ばい分岐", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": z1["flat_path"], "itemStyle": {"color": "#94a3b8"}, "lineStyle": {"color": "#94a3b8", "width": 1.6, "type": "dotted"}, "smooth": 0.15, "showSymbol": False, "connectNulls": True, "endLabel": {"show": True, "distance": 4, "formatter": f"▶ {z1['p_flat']}%", "color": "#cbd5e1", "fontSize": 9.5, "fontWeight": "bold", "fontFamily": "JetBrains Mono"}, "z": 10},
+            {"id": "下落分岐", "name": "下落分岐", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": z1["down_path"], "itemStyle": {"color": "#ef4444"}, "lineStyle": {"color": "#ef4444", "width": 1.8, "type": "dashed"}, "smooth": 0.15, "showSymbol": False, "connectNulls": True, "endLabel": {"show": True, "distance": 4, "formatter": f"▼ {z1['p_down']}%", "color": "#fca5a5", "fontSize": 9.5, "fontWeight": "bold", "fontFamily": "JetBrains Mono"}, "z": 11},
+            {"id": "1分出来高", "name": "1分出来高", "type": "bar", "xAxisIndex": 1, "yAxisIndex": 1, "data": z1["vol_bars"], "barMaxWidth": 5},
+            {"id": "疑似CVD", "name": "疑似CVD", "type": "line", "xAxisIndex": 1, "yAxisIndex": 2, "data": z1["cvd"], "itemStyle": {"color": "#22d3ee"}, "lineStyle": {"color": "#22d3ee", "width": 1.6}, "areaStyle": {"color": "rgba(34,211,238,.10)"}, "showSymbol": False, "connectNulls": True},
+        ]
+        _render_crypto_echarts(
+            {
+                "backgroundColor": "#050811",
+                "legend": {"data": ["1分足", "9EMA", "20EMA", "VWAP", "疑似CVD"], "textStyle": {"color": "#cbd5e1", "fontSize": 9.5}},
+                "axisPointer": {"link": [{"xAxisIndex": "all"}]},
+                "grid": [{"top": 38, "height": "57%", "left": 8, "right": 68, "containLabel": False}, {"top": "74%", "height": "18%", "left": 8, "right": 68, "containLabel": False}],
+                "xAxis": [
+                    {"type": "category", "gridIndex": 0, "boundaryGap": True, "data": z1["times"], "axisLabel": {"show": False}},
+                    {"type": "category", "gridIndex": 1, "boundaryGap": True, "data": z1["times"], "axisLabel": {"color": "#94a3b8", "fontSize": 9, "interval": "auto", "hideOverlap": True}},
+                ],
+                "yAxis": [
+                    {"type": "value", "gridIndex": 0, "position": "right", "scale": True, "splitLine": {"lineStyle": {"color": "rgba(255,255,255,.04)"}}, "axisLabel": {"color": "#94a3b8", "fontSize": 9}},
+                    {"type": "value", "gridIndex": 1, "show": False},
+                    {"type": "value", "gridIndex": 1, "position": "right", "scale": True, "splitLine": {"show": False}, "axisLabel": {"color": "#22d3ee", "fontSize": 8}},
+                ],
+                "series": s_1m,
+            },
+            height=420 if not pc_cockpit else 480,
+            chart_key=f"cdd_1m_{sym}",
+            symbol=sym,
+            is_1m_mode=True,
+            usdjpy=usdjpy,
+            pos_ctx=pos_ctx,
+            alert_ctx=alert_ctx,
+        )
+        st.markdown(
+            f'<div class="dd-3way-strip"><span style="color:#7dd3fc;font-weight:800;">1分足・直近10分3分岐:</span>'
+            f'<span><span style="color:#6ee7b7;font-weight:800;">▲上昇 {z1["p_up"]}%</span> / '
+            f'<span style="color:#cbd5e1;font-weight:800;">▶横ばい {z1["p_flat"]}%</span> / '
+            f'<span style="color:#fca5a5;font-weight:800;">▼下落 {z1["p_down"]}%</span></span></div>',
+            unsafe_allow_html=True
+        )
+    else:
+        s3w = traj["short_3way"]
+        ml_data = [
+            {"yAxis": round(tp_ref, 6), "lineStyle": {"color": "#10b981", "type": "dashed", "width": 1.3}, "label": {"formatter": f"TP {fmt_usdt(tp_ref)}", "color": "#6ee7b7", "fontSize": 8.5, "position": "insideStartTop", "backgroundColor": "rgba(5,8,17,.88)", "padding": [1, 4], "borderRadius": 3}},
+            {"yAxis": round(half_r_ref, 6), "lineStyle": {"color": "#facc15", "type": "dashed", "width": 1.1}, "label": {"formatter": f"+1.0R {fmt_usdt(half_r_ref)}", "color": "#fde047", "fontSize": 8.0, "position": "insideMiddleTop", "backgroundColor": "rgba(5,8,17,.88)", "padding": [1, 4], "borderRadius": 3}},
+            {"yAxis": round(sl_ref, 6), "lineStyle": {"color": "#ef4444", "type": "dashed", "width": 1.3}, "label": {"formatter": f"SL {fmt_usdt(sl_ref)}", "color": "#fca5a5", "fontSize": 8.5, "position": "insideStartBottom", "backgroundColor": "rgba(5,8,17,.88)", "padding": [1, 4], "borderRadius": 3}},
+        ]
+        if show_liq_asia:
+            if traj.get("asia_high"):
+                ml_data.append({"yAxis": traj["asia_high"], "lineStyle": {"color": "#7dd3fc", "type": "dotted", "width": 1.1}, "label": {"formatter": f"Asia高 {fmt_usdt(traj['asia_high'])}", "color": "#7dd3fc", "fontSize": 8.0, "position": "insideEndTop"}})
+            if traj.get("asia_low"):
+                ml_data.append({"yAxis": traj["asia_low"], "lineStyle": {"color": "#fda4af", "type": "dotted", "width": 1.1}, "label": {"formatter": f"Asia安 {fmt_usdt(traj['asia_low'])}", "color": "#fda4af", "fontSize": 8.0, "position": "insideEndBottom"}})
 
-    # 最新関連ニュース一覧
+        # 魔改造②・③：3大セッション背景シェーディング ＋ 清算マグネット帯
+        ma_data = [
+            [{"name": "アジア(JST9-15)", "xAxis": "00:00", "itemStyle": {"color": "rgba(56,189,248,.03)"}, "label": {"position": "insideBottom", "color": "rgba(125,211,252,.65)", "fontSize": 8}}, {"xAxis": "06:00"}],
+            [{"name": "ロンドン(JST15-22)", "xAxis": "06:00", "itemStyle": {"color": "rgba(168,85,247,.03)"}, "label": {"position": "insideBottom", "color": "rgba(216,180,254,.65)", "fontSize": 8}}, {"xAxis": "13:00"}],
+            [{"name": "NY(JST22-5)", "xAxis": "13:00", "itemStyle": {"color": "rgba(245,158,11,.04)"}, "label": {"position": "insideBottom", "color": "rgba(253,224,71,.70)", "fontSize": 8}}, {"xAxis": "20:00"}],
+        ]
+        if show_liq_asia:
+            for lz in traj.get("liq_zones", []):
+                bg_c = "rgba(16,185,129,.08)" if lz["dir"] == "UP" else "rgba(244,63,94,.08)"
+                tx_c = "#6ee7b7" if lz["dir"] == "UP" else "#fda4af"
+                ma_data.append([{"name": lz["name"], "yAxis": lz["lo"], "itemStyle": {"color": bg_c}, "label": {"position": "insideRight", "color": tx_c, "fontSize": 8, "backgroundColor": "rgba(5,8,17,.85)", "padding": [1, 4], "borderRadius": 3}}, {"yAxis": lz["hi"]}])
+
+        # 重要点パルス（押目・高値・NOW）
+        rpts = [
+            {"name": "押目", "value": [traj["dip_time"], traj["dip_px"]], "itemStyle": {"color": "#10b981"}, "label": {"position": "bottom"}},
+            {"name": "高値", "value": [traj["peak_time"], traj["peak_px"]], "itemStyle": {"color": "#f43f5e"}, "label": {"position": "top"}},
+        ]
+        if traj["has_actual"] and traj["last_act_idx"] >= 0:
+            rpts.append({"name": "NOW", "value": [traj["slots"][traj["last_act_idx"]], traj["actual"][traj["last_act_idx"]]], "itemStyle": {"color": "#ffffff"}, "label": {"position": "top"}})
+
+        series_list = [
+            {"id": "outer_base", "name": "outer_base", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": traj["live_p15"], "stack": "fan_out", "lineStyle": {"opacity": 0}, "smooth": 0.15, "showSymbol": False, "connectNulls": True, "silent": True, "z": 1},
+            {"id": "10-90%分位帯", "name": "10-90%分位帯", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": traj["live_bdiff"], "stack": "fan_out", "lineStyle": {"opacity": 0}, "areaStyle": {"color": "rgba(99,102,241,.09)"}, "smooth": 0.15, "showSymbol": False, "connectNulls": True, "silent": True, "z": 1},
+            {"id": "inner_base", "name": "inner_base", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": traj["live_p32"], "stack": "fan_in", "lineStyle": {"opacity": 0}, "smooth": 0.15, "showSymbol": False, "connectNulls": True, "silent": True, "z": 2},
+            {"id": "コア帯", "name": "コア帯", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": traj["live_bdiff_in"], "stack": "fan_in", "itemStyle": {"color": "#38bdf8"}, "lineStyle": {"opacity": 0}, "areaStyle": {"color": "rgba(56,189,248,.16)"}, "smooth": 0.15, "showSymbol": False, "connectNulls": True, "silent": True, "z": 2},
+            {"id": "当日実測", "name": "当日実測", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": traj["actual"], "itemStyle": {"color": "#ffffff"}, "lineStyle": {"color": "#ffffff", "width": 2.4, "shadowBlur": 8, "shadowColor": "rgba(255,255,255,.5)"}, "showSymbol": False, "connectNulls": True, "z": 14},
+            {"id": "ライブ修正", "name": "ライブ修正", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": traj["live_p50"], "itemStyle": {"color": "#38bdf8"}, "lineStyle": {"color": "#38bdf8", "width": 2.2, "shadowBlur": 10, "shadowColor": "rgba(56,189,248,.5)"}, "smooth": 0.15, "showSymbol": False, "connectNulls": True, "markLine": {"symbol": ["none", "none"], "data": ml_data}, "markArea": {"silent": True, "data": ma_data}, "z": 10},
+            {"id": "朝ロック", "name": "朝ロック", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": traj["locked_p50"], "itemStyle": {"color": "#c084fc"}, "lineStyle": {"color": "#c084fc", "width": 1.6, "type": "dashed"}, "smooth": 0.15, "showSymbol": False, "connectNulls": True, "z": 8},
+            {"id": "VWAP", "name": "VWAP", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": traj["vwap"], "itemStyle": {"color": "#fbbf24"}, "lineStyle": {"color": "#fbbf24", "width": 1.3, "type": "dotted"}, "showSymbol": False, "connectNulls": True, "z": 6},
+            {"id": "上昇分岐", "name": "上昇分岐", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": s3w["up_path"], "itemStyle": {"color": "#10b981"}, "lineStyle": {"color": "#10b981", "width": 1.8, "type": "dashed"}, "smooth": 0.15, "showSymbol": False, "connectNulls": True, "endLabel": {"show": True, "distance": 4, "formatter": f"▲ {s3w['p_up']}%", "color": "#6ee7b7", "fontSize": 9.5, "fontWeight": "bold", "fontFamily": "JetBrains Mono"}, "z": 11},
+            {"id": "横ばい分岐", "name": "横ばい分岐", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": s3w["flat_path"], "itemStyle": {"color": "#94a3b8"}, "lineStyle": {"color": "#94a3b8", "width": 1.6, "type": "dotted"}, "smooth": 0.15, "showSymbol": False, "connectNulls": True, "endLabel": {"show": True, "distance": 4, "formatter": f"▶ {s3w['p_flat']}%", "color": "#cbd5e1", "fontSize": 9.5, "fontWeight": "bold", "fontFamily": "JetBrains Mono"}, "z": 10},
+            {"id": "下落分岐", "name": "下落分岐", "type": "line", "xAxisIndex": 0, "yAxisIndex": 0, "data": s3w["down_path"], "itemStyle": {"color": "#ef4444"}, "lineStyle": {"color": "#ef4444", "width": 1.8, "type": "dashed"}, "smooth": 0.15, "showSymbol": False, "connectNulls": True, "endLabel": {"show": True, "distance": 4, "formatter": f"▼ {s3w['p_down']}%", "color": "#fca5a5", "fontSize": 9.5, "fontWeight": "bold", "fontFamily": "JetBrains Mono"}, "z": 11},
+            {"id": "重要点", "name": "重要点", "type": "effectScatter", "xAxisIndex": 0, "yAxisIndex": 0, "data": rpts, "symbolSize": 7, "rippleEffect": {"brushType": "stroke", "scale": 2.8}, "label": {"show": True, "formatter": "{b}", "color": "#f8fafc", "fontSize": 8.8, "fontWeight": "bold", "backgroundColor": "rgba(5,8,17,.88)", "padding": [1, 4], "borderRadius": 3}, "z": 15},
+            {"id": "当日出来高", "name": "当日出来高", "type": "bar", "xAxisIndex": 1, "yAxisIndex": 1, "data": [{"value": 0, "itemStyle": {"color": "transparent"}} if v is None else {"value": v, "itemStyle": {"color": "rgba(16,185,129,.52)" if d > 0 else "rgba(239,68,68,.52)"}} for v, d in zip(traj["actual_vols"], traj["actual_dirs"])], "barMaxWidth": 4},
+            {"id": "疑似CVD", "name": "疑似CVD", "type": "line", "xAxisIndex": 1, "yAxisIndex": 2, "data": traj["cvd_arr"], "itemStyle": {"color": "#22d3ee"}, "lineStyle": {"color": "#22d3ee", "width": 1.6}, "areaStyle": {"color": "rgba(34,211,238,.10)"}, "showSymbol": False, "connectNulls": True},
+        ]
+
+        _render_crypto_echarts(
+            {
+                "backgroundColor": "#050811",
+                "legend": {"data": ["当日実測", "ライブ修正", "朝ロック", "コア帯", "VWAP", "疑似CVD"], "textStyle": {"color": "#cbd5e1", "fontSize": 9.5}},
+                "axisPointer": {"link": [{"xAxisIndex": "all"}]},
+                "grid": [{"top": 38, "height": "57%", "left": 8, "right": 68, "containLabel": False}, {"top": "74%", "height": "18%", "left": 8, "right": 68, "containLabel": False}],
+                "xAxis": [
+                    {"type": "category", "gridIndex": 0, "boundaryGap": False, "data": traj["slots"], "axisLabel": {"show": False}},
+                    {"type": "category", "gridIndex": 1, "boundaryGap": False, "data": traj["slots"], "axisLabel": {"color": "#94a3b8", "fontSize": 9, "interval": "auto", "hideOverlap": True}},
+                ],
+                "yAxis": [
+                    {"type": "value", "gridIndex": 0, "position": "right", "scale": True, "splitLine": {"lineStyle": {"color": "rgba(255,255,255,.04)"}}, "axisLabel": {"color": "#94a3b8", "fontSize": 9}},
+                    {"type": "value", "gridIndex": 1, "show": False},
+                    {"type": "value", "gridIndex": 1, "position": "right", "scale": True, "splitLine": {"show": False}, "axisLabel": {"color": "#22d3ee", "fontSize": 8}},
+                ],
+                "series": series_list,
+            },
+            height=420 if not pc_cockpit else 480,
+            chart_key=f"cdd_5m_{sym}",
+            symbol=sym,
+            is_1m_mode=False,
+            usdjpy=usdjpy,
+            pos_ctx=pos_ctx,
+            alert_ctx=alert_ctx,
+        )
+
+        st.markdown(
+            f'<div class="dd-3way-strip"><span style="color:#7dd3fc;font-weight:800;">短期90分3分岐:</span>'
+            f'<span><span id="cdd-3w-up" style="color:#6ee7b7;font-weight:800;">▲上昇 {s3w["p_up"]}%</span> / '
+            f'<span id="cdd-3w-fl" style="color:#cbd5e1;font-weight:800;">▶横ばい {s3w["p_flat"]}%</span> / '
+            f'<span id="cdd-3w-dn" style="color:#fca5a5;font-weight:800;">▼下落 {s3w["p_down"]}%</span></span></div>',
+            unsafe_allow_html=True
+        )
+
     if news_items:
         with st.expander(f"📰 {sym} 関連ニュース・カタリスト速報 ({len(news_items)}件)", expanded=False):
             for n in news_items[:6]:
@@ -1242,11 +1541,10 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
                     unsafe_allow_html=True
                 )
 
-    # LAB側へ最新DD解析結果を共有同期
     dd_summary_obj = {
         "symbol": sym,
         "style": in_style,
-        "dd_score": int(np.clip(round(50 + traj["est_close_chg"] * 5.0 + (s3w["p_up"] - s3w["p_down"]) * 0.25), 10, 98)),
+        "dd_score": int(np.clip(round(50 + traj["est_close_chg"] * 5.0 + (traj["short_3way"]["p_up"] - traj["short_3way"]["p_down"]) * 0.25), 10, 98)),
         "est_open_px": traj["est_open_px"],
         "est_close_px": traj["est_close_px"],
         "est_close_chg": traj["est_close_chg"],
@@ -1254,13 +1552,12 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
         "dip_px": traj["dip_px"],
         "peak_time": traj["peak_time"],
         "peak_px": traj["peak_px"],
-        "short_3way": s3w,
+        "short_3way": traj["short_3way"],
         "scenario_probs": mc_res,
         "updated_at": now_jst().strftime("%Y-%m-%d %H:%M:%S"),
     }
     sync_dd_to_shared(sym, dd_summary_obj, persist=True)
 
-    # 15秒非破壊差分パッチ
     if hasattr(st, "fragment") and auto_sync:
         @st.fragment(run_every="15s")
         def _cdd_live_patch():
@@ -1272,34 +1569,75 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
             if not st_tick.get("valid"):
                 return
             tr_t = st_tick["traj"]
+            z1_t = st_tick["z1_pay"]
             px_t = st_tick["curr_px"]
             chg_t = st_tick["chg_pct"]
             s3_t = tr_t["short_3way"]
             aura_t = "#10b981" if tr_t["est_close_chg"] >= 0 else "#ef4444"
             chg_c_t = "#10b981" if chg_t >= 0 else "#ef4444"
-            _dispatch_live_patch(
-                f"cdd_5m_{sym}",
-                {
-                    "series_map": {
-                        "当日実測": tr_t["actual"],
-                        "ライブ修正": tr_t["live_p50"],
-                        "VWAP": tr_t["vwap"],
-                        "上昇分岐": s3_t["up_path"],
-                        "横ばい分岐": s3_t["flat_path"],
-                        "下落分岐": s3_t["down_path"],
-                        "疑似CVD": tr_t["cvd_arr"],
+            is_1m_now = bool(st.session_state.get(f"cdd_tf_{sym}") == "1分足(直近90分ズーム)" and z1_t.get("valid"))
+
+            if is_1m_now:
+                _dispatch_live_patch(
+                    f"cdd_1m_{sym}",
+                    {
+                        "x_times": z1_t["times"],
+                        "series_map": {
+                            "1分足": z1_t["ohlc"],
+                            "9EMA": z1_t["ema9"],
+                            "20EMA": z1_t["ema20"],
+                            "VWAP": z1_t["vwap"],
+                            "上昇分岐": z1_t["up_path"],
+                            "横ばい分岐": z1_t["flat_path"],
+                            "下落分岐": z1_t["down_path"],
+                            "1分出来高": z1_t["vol_bars"],
+                            "疑似CVD": z1_t["cvd"],
+                        },
+                        "end_labels": {
+                            "上昇分岐": f"▲ {z1_t['p_up']}%",
+                            "横ばい分岐": f"▶ {z1_t['p_flat']}%",
+                            "下落分岐": f"▼ {z1_t['p_down']}%",
+                        },
+                        "dom_updates": {
+                            "cdd-live-px": {"text": fmt_usdt(px_t)},
+                            "cdd-live-chg": {"text": f"{chg_t:+.2f}% (UTC日足比)", "color": chg_c_t},
+                            "cdd-live-close": {"text": f"{fmt_usdt(tr_t['est_close_px'])} ({tr_t['est_close_chg']:+.2f}%)", "color": aura_t},
+                            "cdd-hero-card": {"borderColor": aura_t},
+                        },
                     },
-                    "end_labels": {
-                        "上昇分岐": f"▲ {s3_t['p_up']}%",
-                        "横ばい分岐": f"▶ {s3_t['p_flat']}%",
-                        "下落分岐": f"▼ {s3_t['p_down']}%",
+                )
+            else:
+                _dispatch_live_patch(
+                    f"cdd_5m_{sym}",
+                    {
+                        "series_map": {
+                            "outer_base": tr_t["live_p15"],
+                            "10-90%分位帯": tr_t["live_bdiff"],
+                            "inner_base": tr_t["live_p32"],
+                            "コア帯": tr_t["live_bdiff_in"],
+                            "当日実測": tr_t["actual"],
+                            "ライブ修正": tr_t["live_p50"],
+                            "朝ロック": tr_t["locked_p50"],
+                            "VWAP": tr_t["vwap"],
+                            "上昇分岐": s3_t["up_path"],
+                            "横ばい分岐": s3_t["flat_path"],
+                            "下落分岐": s3_t["down_path"],
+                            "疑似CVD": tr_t["cvd_arr"],
+                        },
+                        "end_labels": {
+                            "上昇分岐": f"▲ {s3_t['p_up']}%",
+                            "横ばい分岐": f"▶ {s3_t['p_flat']}%",
+                            "下落分岐": f"▼ {s3_t['p_down']}%",
+                        },
+                        "dom_updates": {
+                            "cdd-live-px": {"text": fmt_usdt(px_t)},
+                            "cdd-live-chg": {"text": f"{chg_t:+.2f}% (UTC日足比)", "color": chg_c_t},
+                            "cdd-live-close": {"text": f"{fmt_usdt(tr_t['est_close_px'])} ({tr_t['est_close_chg']:+.2f}%)", "color": aura_t},
+                            "cdd-hero-card": {"borderColor": aura_t},
+                            "cdd-3w-up": {"text": f"▲上昇 {s3_t['p_up']}%"},
+                            "cdd-3w-fl": {"text": f"▶横ばい {s3_t['p_flat']}%"},
+                            "cdd-3w-dn": {"text": f"▼下落 {s3_t['p_down']}%"},
+                        },
                     },
-                    "dom_updates": {
-                        "cdd-live-px": {"text": fmt_usdt(px_t)},
-                        "cdd-live-chg": {"text": f"{chg_t:+.2f}% (UTC日足比)", "color": chg_c_t},
-                        "cdd-live-close": {"text": f"{fmt_usdt(tr_t['est_close_px'])} ({tr_t['est_close_chg']:+.2f}%)", "color": aura_t},
-                        "cdd-hero-card": {"borderColor": aura_t},
-                    },
-                },
-            )
+                )
         _cdd_live_patch()
