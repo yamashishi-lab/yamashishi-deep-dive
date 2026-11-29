@@ -3,7 +3,7 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 import unicodedata, hashlib, hmac, json, os, re, ssl, time, threading, sqlite3, traceback, secrets, math, copy
-import urllib.parse, urllib.request, xml.etree.ElementTree as ET
+import urllib.parse, urllib.request, urllib.error, xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
@@ -23,7 +23,7 @@ def now_utc() -> datetime:
 _ERROR_LOCK = threading.RLock()
 _IN_ERROR_LOGGING = threading.local()
 _FALLBACK_ERROR_LOGS = []
-MAX_ERROR_LOGS = 200
+MAX_ERROR_LOGS = 300
 
 DB_SQLITE_PATH = "yamashishi_crypto_core.db"
 _DB_LOCK = threading.RLock()
@@ -90,7 +90,7 @@ def _supabase_rest_get(key: str):
                 "apikey": sb_key,
                 "Authorization": f"Bearer {sb_key}",
                 "Accept": "application/json",
-                "User-Agent": "YamashishiCryptoLab/2.0"
+                "User-Agent": "YamashishiCryptoLab/3.0"
             },
             method="GET"
         )
@@ -123,7 +123,7 @@ def _supabase_rest_upsert(key: str, val) -> bool:
                 "Authorization": f"Bearer {sb_key}",
                 "Content-Type": "application/json",
                 "Prefer": "resolution=merge-duplicates,return=minimal",
-                "User-Agent": "YamashishiCryptoLab/2.0"
+                "User-Agent": "YamashishiCryptoLab/3.0"
             },
             method="POST"
         )
@@ -273,19 +273,21 @@ def db_set(key: str, val):
 init_sqlite_db()
 
 # =========================================================================
-# 2. 暗号化・認証・Gemini API 共通関数
+# 2. 暗号化・認証・Gemini API（3段階認証フォールバック＋接続テスト完全移植）
 # =========================================================================
 GEMINI_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
     "gemini-3-flash-preview",
     "gemini-3.1-pro-preview",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
 ]
 GEMINI_MODEL_DISPLAY_NAMES = {
-    "gemini-2.5-flash": "Gemini 2.5 Flash (推奨・高速安定モデル)",
-    "gemini-2.5-pro": "Gemini 2.5 Pro (高推論モデル)",
-    "gemini-3-flash-preview": "Gemini 3 Flash Preview (最新高速モデル)",
-    "gemini-3.1-pro-preview": "Gemini 3.1 Pro Preview (最新フラッグシップ)",
+    "gemini-3-flash-preview": "Gemini 3 Flash Preview (推奨・最新高速マルチモーダル)",
+    "gemini-3.1-pro-preview": "Gemini 3.1 Pro Preview (最新フラッグシップ高推論モデル)",
+    "gemini-3.1-flash-lite-preview": "Gemini 3.1 Flash-Lite Preview (超軽量・高速モデル)",
+    "gemini-2.5-flash": "Gemini 2.5 Flash (従来標準モデル)",
+    "gemini-2.5-pro": "Gemini 2.5 Pro (従来高推論モデル)",
 }
 
 def _derive_crypto_key(salt: bytes) -> bytes:
@@ -356,20 +358,32 @@ def load_gemini_cfg() -> dict:
     raw = db_get("crypto_llm", {})
     if not isinstance(raw, dict):
         raw = {}
-    mod = str(raw.get("gemini_model") or "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-    dec_k = sanitize_api_key(decrypt_secret_str(raw.get("enc_gemini_key") or ""))
+    mod = str(raw.get("gemini_model") or raw.get("models", {}).get("gemini", "gemini-3-flash-preview")).strip() or "gemini-3-flash-preview"
+    dec_k = sanitize_api_key(decrypt_secret_str(raw.get("enc_gemini_key") or raw.get("enc_keys", {}).get("gemini", "")))
     if not _is_valid_gemini_key(dec_k):
         env_k = sanitize_api_key(_safe_get_env_or_secret("GEMINI_API_KEY"))
         dec_k = env_k if _is_valid_gemini_key(env_k) else ""
     return {"model": mod, "api_key": dec_k}
 
 def save_llm_encrypted(model: str, api_key: str):
-    clean_m = re.sub(r"[^A-Za-z0-9_\-\.]", "", str(model or "").strip()) or "gemini-2.5-flash"
+    clean_m = re.sub(r"[^A-Za-z0-9_\-\.]", "", str(model or "").strip()) or "gemini-3-flash-preview"
     clean_api_k = sanitize_api_key(api_key)
     db_set("crypto_llm", {
+        "provider": "gemini",
         "gemini_model": clean_m,
         "enc_gemini_key": encrypt_secret_str(clean_api_k) if clean_api_k else ""
     })
+    try:
+        st.session_state["last_working_gemini_model"] = ""
+    except Exception:
+        pass
+
+def build_gemini_url(model: str) -> str:
+    clean_m = str(model or "").strip()
+    if clean_m.startswith("models/"):
+        clean_m = clean_m[7:]
+    clean_m = re.sub(r"[^A-Za-z0-9_\-\.]", "", clean_m) or "gemini-3-flash-preview"
+    return f"https://generativelanguage.googleapis.com/v1beta/models/{clean_m}:generateContent"
 
 def _gemini_safety_settings() -> list:
     return [
@@ -382,6 +396,63 @@ def _gemini_safety_settings() -> list:
         ]
     ]
 
+def _gemini_headers(api_key: str = "", use_bearer: bool = False) -> dict:
+    h = {"Content-Type": "application/json", "User-Agent": "YamashishiCryptoLab/3.0"}
+    clean_k_val = sanitize_api_key(api_key)
+    if clean_k_val:
+        if use_bearer:
+            h["Authorization"] = f"Bearer {clean_k_val}"
+        else:
+            h["x-goog-api-key"] = clean_k_val
+    return h
+
+@st.cache_data(ttl=3600)
+def fetch_available_gemini_models(api_key: str) -> list:
+    clean_k_val = sanitize_api_key(api_key)
+    if not clean_k_val:
+        return []
+    url = "https://generativelanguage.googleapis.com/v1beta/models"
+    ctx = ssl.create_default_context()
+    for use_bearer in ([False, True] if clean_k_val.startswith("AQ.") else [False]):
+        try:
+            req = urllib.request.Request(url, headers=_gemini_headers(clean_k_val, use_bearer=use_bearer), method="GET")
+            with urllib.request.urlopen(req, context=ctx, timeout=8.0) as r:
+                data = json.loads(r.read().decode("utf-8"))
+                avail = [
+                    m.get("name", "").replace("models/", "")
+                    for m in data.get("models", [])
+                    if "generateContent" in m.get("supportedGenerationMethods", [])
+                    and not any(old in m.get("name", "") for old in ["gemini-1.", "gemini-2.0"])
+                    and any(k in m.get("name", "") for k in ["flash", "pro"])
+                    and not any(x in m.get("name", "") for x in ["image", "tts", "audio", "embedding", "vision", "deep-research"])
+                ]
+                if avail:
+                    avail.sort(
+                        key=lambda n: (
+                            0 if ("gemini-3" in n and "flash" in n and "lite" not in n)
+                            else (1 if ("gemini-3" in n and "pro" in n)
+                                  else (2 if "gemini-3" in n
+                                        else (3 if n == "gemini-2.5-flash"
+                                              else (4 if n == "gemini-2.5-pro" else 5)))),
+                            n
+                        )
+                    )
+                    return avail
+        except Exception:
+            continue
+    return []
+
+def _build_fallback_chain(primary_model: str, api_key: str = "") -> list:
+    chain = []
+    try:
+        last_w = str(st.session_state.get("last_working_gemini_model", "") or "").strip()
+    except Exception:
+        last_w = ""
+    for cand in [last_w] + (fetch_available_gemini_models(api_key) if api_key else []) + [str(primary_model or "").strip()] + GEMINI_MODELS:
+        if cand and cand not in chain:
+            chain.append(cand)
+    return chain[:6]
+
 def _extract_gemini_text(resp_data: dict) -> str:
     cands = resp_data.get("candidates", [])
     if not cands or "content" not in cands[0]:
@@ -390,39 +461,128 @@ def _extract_gemini_text(resp_data: dict) -> str:
     non_thought = [p.get("text", "") for p in parts if "text" in p and not p.get("thought")]
     return "".join(non_thought) if non_thought else "".join([p.get("text", "") for p in parts if "text" in p])
 
+def test_single_llm_api(mod: str, key: str) -> tuple:
+    clean_api_k = sanitize_api_key(key)
+    if not clean_api_k:
+        return False, "Gemini APIキーが空です。キーを入力してから実行してください。"
+    if not _is_valid_gemini_key(clean_api_k):
+        return False, f"APIキーの形式が正しくありません（入力値: {clean_api_k[:4]}...({len(clean_api_k)}文字)）。Google AI Studioのキー（AQ.〜 または AIza〜）を入力してください。"
+    try:
+        st.session_state["last_working_gemini_model"] = ""
+    except Exception:
+        pass
+    ctx = ssl.create_default_context()
+    candidates = _build_fallback_chain(mod, clean_api_k)
+    model_errors = []
+    key_preview = f"{clean_api_k[:6]}...{clean_api_k[-4:]} ({len(clean_api_k)}文字)"
+    auth_attempts = (
+        [("x-goog-api-key", False, False), ("Authorization: Bearer", True, False), ("URL ?key=", False, True)]
+        if clean_api_k.startswith("AQ.")
+        else [("x-goog-api-key", False, False), ("URL ?key=", False, True)]
+    )
+    for idx, m_test in enumerate(candidates):
+        base_url = build_gemini_url(m_test)
+        d = json.dumps({
+            "contents": [{"role": "user", "parts": [{"text": "Respond with OK"}]}],
+            "generationConfig": {"maxOutputTokens": 256},
+            "safetySettings": _gemini_safety_settings()
+        }).encode("utf-8")
+        for auth_label, use_bearer, use_query_key in auth_attempts:
+            try:
+                req = (
+                    urllib.request.Request(f"{base_url}?key={urllib.parse.quote(clean_api_k)}", data=d, headers=_gemini_headers(""), method="POST")
+                    if use_query_key
+                    else urllib.request.Request(base_url, data=d, headers=_gemini_headers(clean_api_k, use_bearer=use_bearer), method="POST")
+                )
+                with urllib.request.urlopen(req, context=ctx, timeout=12.0) as r:
+                    txt = _extract_gemini_text(json.loads(r.read().decode("utf-8")))
+                    try:
+                        st.session_state["last_working_gemini_model"] = m_test
+                    except Exception:
+                        pass
+                    fb_note = f" (※{mod}から自動フォールバック)" if m_test != mod else ""
+                    auth_note = f" / 認証方式: {auth_label}" if (use_bearer or use_query_key) else ""
+                    return True, f"接続成功 [認識キー: {key_preview}] (稼働モデル: {m_test}{fb_note}{auth_note})\n応答: {txt.strip()[:40]}"
+            except urllib.error.HTTPError as he:
+                err_body = ""
+                try:
+                    err_body = he.read().decode("utf-8")
+                except Exception:
+                    pass
+                model_errors.append(f"・{m_test} [{auth_label}]: HTTP {he.code} ({re.sub(r'\\s+', ' ', err_body)[:120] or he.reason})")
+                if he.code == 404:
+                    break
+                if he.code in (400, 401, 403):
+                    time.sleep(0.05)
+                    continue
+                break
+            except Exception as e:
+                model_errors.append(f"・{m_test} [{auth_label}]: 通信例外 ({str(e)})")
+                if not use_query_key:
+                    time.sleep(0.05)
+                    continue
+                break
+        if idx < len(candidates) - 1:
+            time.sleep(0.05)
+    return False, f"全候補モデルの接続テストに失敗しました [送信キー: {key_preview}]:\n" + ("\n".join(model_errors) if model_errors else "詳細エラー情報なし")
+
 def call_real_llm_api(sys_p: str, user_p: str, expect_json: bool = False) -> tuple:
     cfg = load_gemini_cfg()
     api_key = sanitize_api_key(cfg.get("api_key", ""))
-    sel_mod = cfg.get("model", "gemini-2.5-flash")
+    sel_mod = cfg.get("model", "gemini-3-flash-preview")
     if not api_key:
         return None, ""
     ctx = ssl.create_default_context()
-    candidates = [sel_mod] + [m for m in GEMINI_MODELS if m != sel_mod]
-    gen_cfg = {"temperature": 0.75, "maxOutputTokens": 2048}
+    candidates = _build_fallback_chain(sel_mod, api_key)
+    gen_cfg = {"temperature": 0.85, "maxOutputTokens": 4096}
     if expect_json:
         gen_cfg["responseMimeType"] = "application/json"
-    body = json.dumps({
+    d = json.dumps({
         "systemInstruction": {"parts": [{"text": sys_p}]},
         "contents": [{"role": "user", "parts": [{"text": user_p}]}],
         "generationConfig": gen_cfg,
         "safetySettings": _gemini_safety_settings()
     }).encode("utf-8")
-    for cand in candidates[:4]:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand}:generateContent"
-        try:
-            req = urllib.request.Request(
-                url,
-                data=body,
-                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-                method="POST"
+    auth_attempts = (
+        [("x-goog-api-key", False, False), ("Authorization: Bearer", True, False), ("URL ?key=", False, True)]
+        if api_key.startswith("AQ.")
+        else [("x-goog-api-key", False, False), ("URL ?key=", False, True)]
+    )
+    for idx, cand in enumerate(candidates):
+        base_url = build_gemini_url(cand)
+        for auth_label, use_bearer, use_query_key in auth_attempts:
+            req = (
+                urllib.request.Request(f"{base_url}?key={urllib.parse.quote(api_key)}", data=d, headers=_gemini_headers(""), method="POST")
+                if use_query_key
+                else urllib.request.Request(base_url, data=d, headers=_gemini_headers(api_key, use_bearer=use_bearer), method="POST")
             )
-            with urllib.request.urlopen(req, context=ctx, timeout=12.0) as r:
-                out_txt = _extract_gemini_text(json.loads(r.read().decode("utf-8")))
-                if out_txt:
-                    return out_txt, cand
-        except Exception as e:
-            record_system_error("call_real_llm_api", e, f"Model:{cand}")
-            continue
+            try:
+                with urllib.request.urlopen(req, context=ctx, timeout=14.0) as r:
+                    out_txt = _extract_gemini_text(json.loads(r.read().decode("utf-8")))
+                    if out_txt:
+                        try:
+                            st.session_state["last_working_gemini_model"] = cand
+                        except Exception:
+                            pass
+                        return out_txt, cand
+            except urllib.error.HTTPError as he:
+                record_system_error("call_real_llm_api:http", he, f"Model: {cand}, Auth: {auth_label}, Code: {he.code}")
+                if he.code == 404:
+                    break
+                if he.code in (400, 401, 403):
+                    time.sleep(0.05)
+                    continue
+                if he.code in (429, 500, 503):
+                    break
+                return None, ""
+            except Exception as e:
+                record_system_error("call_real_llm_api", e, f"Model: {cand}, Auth: {auth_label}")
+                if not use_query_key:
+                    time.sleep(0.05)
+                    continue
+                break
+        if idx < len(candidates) - 1:
+            time.sleep(0.05)
     return None, ""
 
 def gen_code(em: str) -> str:
@@ -435,8 +595,98 @@ def gen_tok(em: str, act: str) -> str:
         hashlib.sha256
     ).hexdigest()[:16]
 
+PBKDF2_ROUNDS = 50000
+def hash_pin(pin: str, user_salt: str = "") -> str:
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        pin.strip().encode(),
+        (f"{SECRET_KEY}:{user_salt.strip().lower()}" if user_salt else SECRET_KEY).encode(),
+        PBKDF2_ROUNDS
+    ).hex()[:24]
+
+def verify_pin(stored: str, in_pin: str, em: str = "") -> bool:
+    return bool(stored and in_pin) and hmac.compare_digest(stored, hash_pin(in_pin, em))
+
+def get_raw_header_fp() -> str:
+    try:
+        h = {str(k).lower(): str(v) for k, v in dict(getattr(st.context, "headers", {}) or {}).items()}
+        raw = f"{h.get('user-agent','')}|{h.get('accept-language','')}|{h.get('sec-ch-ua-platform','')}"
+    except Exception:
+        raw = "default_env"
+    return hashlib.sha256(raw.encode()).hexdigest()[:12].upper()
+
+def get_client_fp() -> str:
+    raw = get_raw_header_fp()
+    qf = st.query_params.get("dfp", "")
+    if qf:
+        st.session_state["client_dfp"] = qf
+    dfp = st.session_state.get("client_dfp", "")
+    return hashlib.sha256(f"{raw}|{dfp}".encode()).hexdigest()[:12].upper() if dfp else raw
+
 # =========================================================================
-# 3. 暗号資産ユニバース（5大セクター）・スタイル定義（現物LONG専念）
+# 3. 動的有効数字丸め（PEPE/SHIB/BONK等超低価格コイン完全対応）＆ フォーマット
+# =========================================================================
+def round_crypto_px(val: float) -> float:
+    if val is None or (isinstance(val, float) and (np.isnan(val) or not math.isfinite(val))):
+        return 0.0
+    v = float(val)
+    av = abs(v)
+    if av == 0.0:
+        return 0.0
+    if av >= 1000.0:
+        return round(v, 2)
+    if av >= 1.0:
+        return round(v, 4)
+    if av >= 0.01:
+        return round(v, 5)
+    if av >= 0.0001:
+        return round(v, 7)
+    return float(f"{v:.6g}")
+
+def fmt_usdt(val: float) -> str:
+    if val is None or (isinstance(val, float) and (np.isnan(val) or not math.isfinite(val))):
+        return "-"
+    v = float(val)
+    av = abs(v)
+    if av >= 1000:
+        return f"${v:,.2f}"
+    if av >= 1.0:
+        return f"${v:,.3f}"
+    if av >= 0.01:
+        return f"${v:,.4f}"
+    if av >= 0.0001:
+        return f"${v:,.6f}"
+    return f"${v:,.8f}".rstrip("0").rstrip(".") if av > 0 else "$0.00"
+
+def fmt_jpy(val_usdt: float, usdjpy: float) -> str:
+    if val_usdt is None or (isinstance(val_usdt, float) and (np.isnan(val_usdt) or not math.isfinite(val_usdt))):
+        return "-"
+    vj = float(val_usdt) * max(float(usdjpy or 150.0), 1.0)
+    av = abs(vj)
+    if av >= 100:
+        return f"¥{vj:,.0f}"
+    if av >= 1.0:
+        return f"¥{vj:,.2f}"
+    if av >= 0.01:
+        return f"¥{vj:,.4f}"
+    return f"¥{vj:,.6f}".rstrip("0").rstrip(".") if av > 0 else "¥0"
+
+def fmt_dual_px(val_usdt: float, usdjpy: float) -> str:
+    return f"{fmt_usdt(val_usdt)} ({fmt_jpy(val_usdt, usdjpy)})"
+
+def fmt_qty(qty: float) -> str:
+    if qty is None or qty <= 0:
+        return "0"
+    if qty >= 10000:
+        return f"{qty:,.0f}"
+    if qty >= 10:
+        return f"{qty:,.2f}"
+    if qty >= 0.1:
+        return f"{qty:,.4f}"
+    return f"{qty:,.6f}"
+
+# =========================================================================
+# 4. 暗号資産ユニバース（5大セクター）・スタイル定義（現物LONG専念）
 # =========================================================================
 CRYPTO_GENRES = [
     "Major・基軸コア",
@@ -541,51 +791,6 @@ def resolve_crypto_metadata(sym: str) -> dict:
     CRYPTO_METADATA_CACHE[s] = meta
     return meta
 
-# =========================================================================
-# 4. 価格フォーマット（超低価格コイン対応・USDT＋円換算）＆ セッション判定
-# =========================================================================
-def fmt_usdt(val: float) -> str:
-    if val is None or (isinstance(val, float) and (np.isnan(val) or not math.isfinite(val))):
-        return "-"
-    v = float(val)
-    av = abs(v)
-    if av >= 1000:
-        return f"${v:,.2f}"
-    if av >= 1.0:
-        return f"${v:,.3f}"
-    if av >= 0.01:
-        return f"${v:,.4f}"
-    if av >= 0.0001:
-        return f"${v:,.6f}"
-    return f"${v:,.8f}"
-
-def fmt_jpy(val_usdt: float, usdjpy: float) -> str:
-    if val_usdt is None or (isinstance(val_usdt, float) and np.isnan(val_usdt)):
-        return "-"
-    vj = float(val_usdt) * max(float(usdjpy or 150.0), 1.0)
-    av = abs(vj)
-    if av >= 100:
-        return f"¥{vj:,.0f}"
-    if av >= 1.0:
-        return f"¥{vj:,.2f}"
-    if av >= 0.01:
-        return f"¥{vj:,.4f}"
-    return f"¥{vj:,.6f}"
-
-def fmt_dual_px(val_usdt: float, usdjpy: float) -> str:
-    return f"{fmt_usdt(val_usdt)} ({fmt_jpy(val_usdt, usdjpy)})"
-
-def fmt_qty(qty: float) -> str:
-    if qty is None or qty <= 0:
-        return "0"
-    if qty >= 10000:
-        return f"{qty:,.0f}"
-    if qty >= 10:
-        return f"{qty:,.2f}"
-    if qty >= 0.1:
-        return f"{qty:,.4f}"
-    return f"{qty:,.6f}"
-
 def get_crypto_session_regime() -> dict:
     h = now_jst().hour
     if 9 <= h < 15:
@@ -609,7 +814,7 @@ def get_crypto_session_regime() -> dict:
     }
 
 # =========================================================================
-# 5. リアルデータ取得パイプライン（OKX → Bybit → yfinance 3段フォールバック + FR/OI）
+# 5. リアルデータ取得パイプライン（OKX → Bybit → yfinance + FR/OI）
 # =========================================================================
 @st.cache_data(ttl=120)
 def fetch_usdjpy_rate() -> tuple:
@@ -630,7 +835,7 @@ def fetch_fear_and_greed() -> dict:
     try:
         req = urllib.request.Request(
             "https://api.alternative.me/fng/?limit=2",
-            headers={"User-Agent": "YamashishiCryptoLab/2.0"}
+            headers={"User-Agent": "YamashishiCryptoLab/3.0"}
         )
         with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=4.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -657,7 +862,6 @@ def _http_get_json(url: str, timeout: float = 5.0):
 
 @st.cache_data(ttl=60)
 def fetch_crypto_derivatives_metrics(sym: str) -> dict:
-    """魔改造④：OKX公開REST（失敗時Bybit）からFunding Rate（資金調達率）＆ Open Interest（建玉）を無料取得"""
     s = normalize_symbol(sym)
     res = {
         "valid": False,
@@ -824,7 +1028,7 @@ def fetch_crypto_1m_cached(sym: str, limit: int = 120) -> pd.DataFrame:
     return fetch_crypto_ohlcv(sym, "1m", limit)
 
 @st.cache_data(ttl=45)
-def fetch_crypto_15m_cached(sym: str, limit: int = 600) -> pd.DataFrame:
+def fetch_crypto_15m_cached(sym: str, limit: int = 650) -> pd.DataFrame:
     return fetch_crypto_ohlcv(sym, "15m", limit)
 
 @st.cache_data(ttl=600)
@@ -962,7 +1166,7 @@ def load_symbol_intel(sym: str) -> dict:
 def sync_lab_to_shared(sym: str, lab_item: dict, council_turns: list = None, persist: bool = True) -> dict:
     s = normalize_symbol(sym)
     cur = dict(load_symbol_intel(s))
-    cur["schema_version"] = 2
+    cur["schema_version"] = 3
     cur["symbol"] = s
     cur["lab_full"] = lab_item
     if isinstance(council_turns, list):
@@ -976,7 +1180,7 @@ def sync_lab_to_shared(sym: str, lab_item: dict, council_turns: list = None, per
 def sync_dd_to_shared(sym: str, dd_result: dict, persist: bool = True) -> dict:
     s = normalize_symbol(sym)
     cur = dict(load_symbol_intel(s))
-    cur["schema_version"] = 2
+    cur["schema_version"] = 3
     cur["symbol"] = s
     cur["dd_result"] = dd_result
     cur["dd_updated_at"] = now_jst().strftime("%Y-%m-%d %H:%M:%S")
