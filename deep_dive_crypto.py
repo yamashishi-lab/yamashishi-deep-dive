@@ -112,9 +112,7 @@ def _run_vectorized_mc_crypto(
 
     n_rem = max(4, min(int(n_steps), 96))
     rng = np.random.default_rng(42)
-    # 暗号資産のファットテールを再現（自由度3.5のt分布を標準化）
     z_t = rng.standard_t(3.5, size=(n_paths, n_rem)) / math.sqrt(3.5 / 1.5)
-    # 稀なヒゲ・清算スパイク（確率2.5%で±2.2σのジャンプ）
     jump_mask = rng.random((n_paths, n_rem)) < 0.025
     jump_dir = np.where(rng.random((n_paths, n_rem)) < 0.5, 1.0, -1.0)
     z_t = z_t + np.where(jump_mask, jump_dir * 2.2, 0.0)
@@ -123,13 +121,11 @@ def _run_vectorized_mc_crypto(
         raw_arr = np.array([max(float(x), 0.0006) for x in step_sigmas[:n_rem]], dtype=float)
         if len(raw_arr) < n_rem:
             raw_arr = np.pad(raw_arr, (0, n_rem - len(raw_arr)), mode="edge")
-        # 合計分散が rem_sigma_pct^2 と整合しつつ時間帯の強弱（アジア低ボラ／NY高ボラ）を反映
         norm_f = max(rem_sigma_pct, 0.004) / max(float(np.sqrt(np.sum(raw_arr ** 2))), 1e-6)
         sig_vec = np.clip(raw_arr * norm_f, 0.0005, 0.06)[None, :]
     else:
         sig_vec = max(rem_sigma_pct / math.sqrt(n_rem), 0.0006)
 
-    # 指数減衰ドリフト（直近の急変モメンタムほど直後に強く効き、時間経過で減衰）
     w_decay = np.exp(-np.arange(n_rem, dtype=float) / max(n_rem * 0.45, 1.0))
     w_decay = w_decay / max(float(np.sum(w_decay)), 1e-6)
     mu_vec = (rem_drift_pct * w_decay)[None, :]
@@ -332,7 +328,6 @@ def _render_crypto_echarts(
       var audioCtx = null;
       var lastAlertTs = {{}};
 
-      // chart.getOption() を一切呼ばないよう初期シリーズ配列をJSローカル変数にキャッシュ
       var localSeriesMap = {{}};
       if (Array.isArray(opt.series)) {{
         for (var si = 0; si < opt.series.length; si++) {{
@@ -577,7 +572,6 @@ def _render_crypto_echarts(
         }};
       }}
 
-      // 500msスロットル＋requestAnimationFrame（chart.getOption()不使用・軽量更新）
       setInterval(function() {{
         if (document.hidden || !dirty || latestPx === null) return;
         dirty = false;
@@ -602,7 +596,6 @@ def _render_crypto_echarts(
               if (arrA[j] !== null && arrA[j] !== undefined) {{ arrA[j] = latestPx; lastIdxA = j; break; }}
             }}
             upd.push({{ id: '当日実測', name: '当日実測', data: arrA }});
-            // 3分岐の起点も最新ティックに滑らかに追従
             if (lastIdxA >= 0) {{
               ['上昇分岐', '横ばい分岐', '下落分岐'].forEach(function(bName) {{
                 var bArr = localSeriesMap[bName];
@@ -833,7 +826,6 @@ def _build_crypto_1m_zoom_payload(df_1m: pd.DataFrame, ob: dict = None, btc_shoc
         vbars = [{"value": round(float(va[i]), 2), "itemStyle": {"color": "rgba(16,185,129,.58)" if ca[i] >= oa[i] else "rgba(239,68,68,.58)"}} for i in range(n_w)] + [{"value": 0, "itemStyle": {"color": "transparent"}}] * 10
 
         anchor_px = float(ca[-1])
-        # Parkinsonヒゲ込み瞬間ボラティリティ
         hl_log = np.log(np.maximum(ha[-25:], 1e-12) / np.maximum(la[-25:], 1e-12))
         park_sig = float(np.sqrt(np.mean(hl_log ** 2) / (4.0 * math.log(2.0))))
         close_sig = float(np.std(np.diff(ca[-25:]) / np.maximum(ca[-25:-1], 1e-12))) if len(ca) >= 5 else 0.0015
@@ -965,7 +957,6 @@ def _compute_static_slot_stats(sym: str, df_15m: pd.DataFrame, df_5m: pd.DataFra
             slot_q90[k_ext] = slot_q90[n_base - 1] * (1.0 + step_ext)
             slot_step_vols[k_ext] = slot_step_vols[n_base - 1]
 
-    # 過去台帳（CRYPTO_LEDGER_KEY）からのConformal Calibration倍率算出
     cal_scale = 1.0
     hist_cov_pct = 82.0
     try:
@@ -994,7 +985,6 @@ def _compute_static_slot_stats(sym: str, df_15m: pd.DataFrame, df_5m: pd.DataFra
             if tot_cnt >= 12:
                 cov = in_cnt / tot_cnt
                 hist_cov_pct = round(cov * 100.0, 1)
-                # 目標カバレッジ80%に対して狭すぎれば拡大、広すぎれば引き締め
                 cal_scale = float(np.clip(0.80 / max(cov, 0.35), 0.78, 1.75))
     except Exception:
         pass
@@ -1050,7 +1040,6 @@ def _build_crypto_trajectory(
     utc_now = now_utc()
     today_utc_str = utc_now.strftime("%Y-%m-%d")
 
-    # 最新1分足・5分足の直接アンカー
     live_1m_px = float(df_1m["Close"].iloc[-1]) if (df_1m is not None and not df_1m.empty) else 0.0
     curr_px = live_1m_px if live_1m_px > 0 else (float(df_5m["Close"].iloc[-1]) if (df_5m is not None and not df_5m.empty) else float(df_1d["Close"].iloc[-1]))
     prev_px = float(df_1d["Close"].iloc[-2]) if (df_1d is not None and len(df_1d) >= 2) else curr_px
@@ -1096,8 +1085,8 @@ def _build_crypto_trajectory(
                 vol_map[sl_k] = vo_s
                 dir_map[sl_k] = 1 if cl_s >= op_s else -1
 
-    # 最新1分足価格を現在スロットの末尾へ即時アンカー反映（15分スロット確定待ちを解消）
-       cur_slot_str = f"{utc_now.hour:02d}:{(utc_now.minute // 15) * 15:02d}"
+    # Python標準datetime互換の15分スロット丸め（AttributeError完全解消済）
+    cur_slot_str = f"{utc_now.hour:02d}:{(utc_now.minute // 15) * 15:02d}"
     if cur_slot_str in base_slots and live_1m_px > 0:
         actual_map[cur_slot_str] = round_crypto_px(live_1m_px)
         if cur_slot_str not in vwap_map:
@@ -1114,9 +1103,6 @@ def _build_crypto_trajectory(
     has_actual = bool(actual_map)
     last_act_idx = max([i for i, v in enumerate(actual_arr) if v is not None], default=-1)
 
-    # =====================================================================
-    # Shock & Breakout Detector（急騰・急落リアルタイムレジーム判定）
-    # =====================================================================
     ret_5m, ret_15m, ret_30m, rvol_15m, sigma_live_15m = 0.0, 0.0, 0.0, 1.0, 0.004
     if df_5m is not None and len(df_5m) >= 8:
         c5 = df_5m["Close"].values.astype(float)
@@ -1130,7 +1116,6 @@ def _build_crypto_trajectory(
         v_recent = float(np.mean(v5[-3:]))
         v_base = float(np.mean(v5[-51:-3])) if len(v5) >= 51 else float(np.mean(v5))
         rvol_15m = v_recent / max(v_base, 1.0)
-        # Parkinsonヒゲ込み瞬間ボラティリティ（直近6本=30分から15分換算）
         hl_5 = np.log(np.maximum(h5[-6:], 1e-12) / np.maximum(l5[-6:], 1e-12))
         park_5m = float(np.sqrt(np.mean(hl_5 ** 2) / (4.0 * math.log(2.0))))
         sigma_live_15m = max(park_5m * math.sqrt(3.0), abs(ret_15m) * 0.55, 0.0025)
@@ -1152,7 +1137,6 @@ def _build_crypto_trajectory(
         shock_badge = f"🚨 急落ショック検知（15m {ret_15m * 100:+.2f}% / Z={shock_z:+.1f} / RVOL {rvol_15m:.1f}x）→ 急変リロック稼働"
         shock_color = "#ef4444"
 
-    # BTCリアルタイムショック伝播（アルトコインの出遅れ追従）
     btc_beta, btc_corr, btc_lag_pct, btc_shock_drift = 1.0, 0.7, 0.0, 0.0
     if sym != "BTC" and btc_5m is not None and not btc_5m.empty and df_5m is not None and not df_5m.empty:
         try:
@@ -1172,7 +1156,6 @@ def _build_crypto_trajectory(
         except Exception:
             pass
 
-    # 直近30分以内速報ニュース・実板壁・FRバイアス統合
     breaking_news = [n for n in news_items if float(n.get("age_h", 99.0)) <= 0.5]
     pos_brk = sum(1 for n in breaking_news if n.get("sent") == "POS")
     neg_brk = sum(1 for n in breaking_news if n.get("sent") == "NEG")
@@ -1192,7 +1175,6 @@ def _build_crypto_trajectory(
     drift_total = news_shock_bias + lab_bias + fr_bias + ob_bias + btc_shock_drift
     est_open = prev_px
 
-    # 朝ロック軌道（UTC 0:00基準）
     locked_p50, locked_p85, locked_p15, locked_bdiff, locked_p32, locked_bdiff_in = ([] for _ in range(6))
     for i in range(n_slots):
         frac = min(i / max(n_base - 1, 1), 1.0)
@@ -1231,7 +1213,6 @@ def _build_crypto_trajectory(
         ledger[sym] = sym_hist
         db_set(CRYPTO_LEDGER_KEY, ledger)
 
-    # 清算マグネット帯（50x清算帯）
     liq_zones = []
     swing_hi, swing_lo = 0.0, 0.0
     if src_today is not None and not src_today.empty:
@@ -1243,13 +1224,9 @@ def _build_crypto_trajectory(
         if swing_lo > 0:
             liq_zones.append({"name": "🧲 50xロング清算狩り帯", "lo": round_crypto_px(swing_lo * 0.975), "hi": round_crypto_px(swing_lo * 0.985), "dir": "DOWN"})
 
-    # 実板壁の参照
     bid_wall_px = float(ob.get("bid_wall_px", 0.0)) if (isinstance(ob, dict) and ob.get("valid")) else 0.0
     ask_wall_px = float(ob.get("ask_wall_px", 0.0)) if (isinstance(ob, dict) and ob.get("valid")) else 0.0
 
-    # =====================================================================
-    # NOW以降のライブ適応軌道（急変時は平均回帰を解除し指数減衰モメンタム＋壁クッション）
-    # =====================================================================
     live_p50, live_p85, live_p15, live_bdiff, live_p32, live_bdiff_in = ([None] * n_slots for _ in range(6))
     mom_1h = 0.0
     if has_actual and last_act_idx >= 0:
@@ -1260,7 +1237,6 @@ def _build_crypto_trajectory(
             mom_1h = (prev_4[-1] - prev_4[0]) / prev_4[0]
 
         rem_slots = max(n_slots - 1 - last_act_idx, 1)
-        # 瞬間ボラと過去ボラの大きい方を採用し、急変時は分位帯を自動拡張
         vol_boost = max(1.0, (sigma_live_15m / max(hist_sig_now, 0.0025)) * 1.12) * news_vol_mult * cal_scale
 
         for i in range(last_act_idx, n_slots):
@@ -1271,10 +1247,8 @@ def _build_crypto_trajectory(
                 ub = apx * 0.0015
                 db = apx * 0.0015
             elif shock_mode != "NORMAL":
-                # 急騰・急落レジーム：平均回帰（slot_means）を無効化し、指数減衰モメンタム＋マグネット吸い寄せを適用
-                tau = 6.5  # 約90分でモメンタムが減衰する時定数
+                tau = 6.5
                 decay_curve = 1.0 - math.exp(-k_step / tau)
-                # 急騰時は直上ショート清算帯への吸い寄せ(Magnet Pull)を加算
                 magnet_pull = 0.0
                 if shock_mode == "SHOCK_SURGE" and swing_hi > apx and (swing_hi * 1.02 - apx) / apx <= 0.045:
                     magnet_pull = ((swing_hi * 1.018 - apx) / apx) * 0.45 * decay_curve
@@ -1284,7 +1258,6 @@ def _build_crypto_trajectory(
                 shock_proj = (ret_15m * 1.65 + ret_30m * 0.65) * decay_curve + (drift_total * 0.85) * rf + magnet_pull
                 mid = apx * (1.0 + shock_proj)
 
-                # 実板壁クッション：強固な売り壁・買い壁の手前では突き抜けを緩やかに減衰
                 if ask_wall_px > apx and mid > ask_wall_px:
                     mid = ask_wall_px + (mid - ask_wall_px) * 0.35
                 if 0 < bid_wall_px < apx and mid < bid_wall_px:
@@ -1295,7 +1268,6 @@ def _build_crypto_trajectory(
                 ub = apx * max(dyn_sig * scale_f * 1.15, 0.004)
                 db = apx * max(dyn_sig * scale_f * 1.15, 0.004)
             else:
-                # 平時モード：過去統計曲線＋VWAP・BTC・板不均衡ドリフト
                 vw_bias = float(np.clip((apx - cur_vw) / max(cur_vw, 1e-12) * 0.35 + mom_1h * 0.45, -0.045, 0.045))
                 rel_move = (float(slot_means[i]) - float(slot_means[last_act_idx])) + (drift_total * 0.75 + vw_bias) * rf
                 mid = apx * (1.0 + rel_move)
@@ -1321,7 +1293,6 @@ def _build_crypto_trajectory(
     else:
         live_p50, live_p85, live_p15, live_bdiff, live_p32, live_bdiff_in = locked_p50, locked_p85, locked_p15, locked_bdiff, locked_p32, locked_bdiff_in
 
-    # 当日実測と朝ロックの現在までの予測誤差MAE%を算出
     mae_today_pct = 0.0
     mae_pairs = [
         abs(float(actual_arr[i]) - float(locked_p50[i])) / max(float(actual_arr[i]), 1e-12) * 100.0
@@ -1330,7 +1301,6 @@ def _build_crypto_trajectory(
     if mae_pairs:
         mae_today_pct = round(float(np.mean(mae_pairs)), 2)
 
-    # NOWを起点とした短期90分（6スロット）3分岐点線軌道（BTCショック・実板不均衡連動）
     up_path, flat_path, down_path = [None] * n_slots, [None] * n_slots, [None] * n_slots
     p_up, p_flat, p_down = 34, 33, 33
     if has_actual and last_act_idx >= 0:
@@ -1568,12 +1538,10 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
     shared_entry = load_symbol_intel(sym)
     active_lab = shared_entry.get("lab_full") if isinstance(shared_entry.get("lab_full"), dict) else None
 
-    # 銘柄切替時のみフラグメント実行カウンタを初期化（毎回リセットしない）
     frag_run_key = f"cdd_frag_runs_{sym}"
     if frag_run_key not in st.session_state:
         st.session_state[frag_run_key] = 0
 
-    # 静的データ（日足・15m過去統計・ニュース・VP28・ヒートマップ）は5分間session_stateに保持し15秒パッチを超軽量化
     static_cache_key = f"cdd_static_pack_{sym}"
     static_pack = st.session_state.get(static_cache_key)
     now_ts = time.time()
@@ -1603,7 +1571,6 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
         st.session_state[static_cache_key] = static_pack
 
     def _compute_fast_snap() -> dict:
-        """軽量セット（1m足・5m足・実板・FR/OI・BTC 1m/5m）のみ並列取得して軌道を高速計算"""
         with ThreadPoolExecutor(max_workers=6) as ex:
             f_5m = ex.submit(fetch_crypto_5m_cached, sym, 300)
             f_1m = ex.submit(fetch_crypto_1m_cached, sym, 120)
@@ -1711,7 +1678,6 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
         unsafe_allow_html=True
     )
 
-    # 急騰・急落リロック状態バナー
     sh_mode = traj.get("shock_mode", "NORMAL")
     sh_col = traj.get("shock_color", "#38bdf8")
     sh_bg = "rgba(16,185,129,0.16)" if sh_mode == "SHOCK_SURGE" else ("rgba(239,68,68,0.18)" if sh_mode == "SHOCK_CRASH" else "rgba(15,23,42,0.85)")
@@ -1723,7 +1689,6 @@ def render_crypto_deep_dive_page(init_symbol: str = "BTC", init_style: str = "�
         unsafe_allow_html=True
     )
 
-    # 30分以内速報ニュースアラートバナー
     brk_list = traj.get("breaking_news") or []
     if brk_list:
         bn = brk_list[0]
