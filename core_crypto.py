@@ -2,9 +2,8 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import numpy as np
-import unicodedata, hashlib, hmac, json, os, re, ssl, time, threading, sqlite3, uuid, traceback, secrets, html, math, copy
-import urllib.parse, urllib.request, urllib.error, xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import unicodedata, hashlib, hmac, json, os, re, ssl, time, threading, sqlite3, traceback, secrets, math, copy
+import urllib.parse, urllib.request, xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
@@ -91,7 +90,7 @@ def _supabase_rest_get(key: str):
                 "apikey": sb_key,
                 "Authorization": f"Bearer {sb_key}",
                 "Accept": "application/json",
-                "User-Agent": "YamashishiCryptoLab/1.0"
+                "User-Agent": "YamashishiCryptoLab/2.0"
             },
             method="GET"
         )
@@ -124,7 +123,7 @@ def _supabase_rest_upsert(key: str, val) -> bool:
                 "Authorization": f"Bearer {sb_key}",
                 "Content-Type": "application/json",
                 "Prefer": "resolution=merge-duplicates,return=minimal",
-                "User-Agent": "YamashishiCryptoLab/1.0"
+                "User-Agent": "YamashishiCryptoLab/2.0"
             },
             method="POST"
         )
@@ -591,26 +590,26 @@ def get_crypto_session_regime() -> dict:
     h = now_jst().hour
     if 9 <= h < 15:
         return {
-            "label": "アジア時間 (JST 9:00-15:00 / UTC日足切替直後)",
-            "advice": "UTC 0:00（JST 9:00）の日足確定直後は初動レンジ形成期です。VWAPへの押し目反発とBTCの方向一致を確認してから執行してください。"
+            "label": "アジア時間 (JST 9:00-15:00 / UTC 00:00-06:00)",
+            "advice": "UTC 0:00（JST 9:00）の日足確定直後は初動レンジ（Asia High/Low）形成期です。VWAPへの押し目反発とBTCの方向一致を確認してください。"
         }
     if 15 <= h < 22:
         return {
-            "label": "欧州ロンドン時間 (JST 15:00-22:00 / 出来高拡大期)",
-            "advice": "欧州勢の参入でアジア高安のブレイクやダマシ（ストップ狩り）が起きやすい時間帯です。OB支持帯と出来高急増を確認してください。"
+            "label": "欧州ロンドン時間 (JST 15:00-22:00 / UTC 06:00-13:00)",
+            "advice": "欧州勢の参入でAsia High/Lowのストップ狩り・ブレイクが起きやすい時間帯です。OB支持帯と出来高急増を確認してください。"
         }
     if h >= 22 or h < 5:
         return {
-            "label": "米国NY時間 (JST 22:00-翌5:00 / 最大ボラティリティ期)",
+            "label": "米国NY時間 (JST 22:00-翌5:00 / UTC 13:00-20:00)",
             "advice": "米株・現物ETFフローが直撃する1日で最も値幅が出る時間帯です。+1.0R到達時の50%分割利確と逆指値ロックを厳守してください。"
         }
     return {
-        "label": "早朝メンテナンス・薄商い期 (JST 5:00-9:00)",
+        "label": "早朝薄商い・清算狩り警戒期 (JST 5:00-9:00 / UTC 20:00-24:00)",
         "advice": "NY引け後からUTC日足確定前は板が薄くなりヒゲが出やすい時間帯です。無理な飛びつきは控え、JST 9:00の確定足を待機してください。"
     }
 
 # =========================================================================
-# 5. リアルデータ取得パイプライン（OKX → Bybit → yfinance 3段フォールバック）
+# 5. リアルデータ取得パイプライン（OKX → Bybit → yfinance 3段フォールバック + FR/OI）
 # =========================================================================
 @st.cache_data(ttl=120)
 def fetch_usdjpy_rate() -> tuple:
@@ -631,7 +630,7 @@ def fetch_fear_and_greed() -> dict:
     try:
         req = urllib.request.Request(
             "https://api.alternative.me/fng/?limit=2",
-            headers={"User-Agent": "YamashishiCryptoLab/1.0"}
+            headers={"User-Agent": "YamashishiCryptoLab/2.0"}
         )
         with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=4.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -656,13 +655,87 @@ def _http_get_json(url: str, timeout: float = 5.0):
     with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
+@st.cache_data(ttl=60)
+def fetch_crypto_derivatives_metrics(sym: str) -> dict:
+    """魔改造④：OKX公開REST（失敗時Bybit）からFunding Rate（資金調達率）＆ Open Interest（建玉）を無料取得"""
+    s = normalize_symbol(sym)
+    res = {
+        "valid": False,
+        "funding_rate_pct": 0.0,
+        "next_funding_pct": 0.0,
+        "oi_usd": 0.0,
+        "oi_coins": 0.0,
+        "source": "-",
+        "edge_label": "FR/OIデータ取得待機",
+        "edge_color": "#94a3b8",
+        "bias_adj": 0.0,
+    }
+    inst_okx = f"{s}-USDT-SWAP"
+    try:
+        fr_data = _http_get_json(f"https://www.okx.com/api/v5/public/funding-rate?instId={urllib.parse.quote(inst_okx)}", timeout=3.5)
+        fr_rows = fr_data.get("data") or []
+        if fr_rows:
+            fr_val = float(fr_rows[0].get("fundingRate") or 0.0) * 100.0
+            nfr_val = float(fr_rows[0].get("nextFundingRate") or fr_rows[0].get("fundingRate") or 0.0) * 100.0
+            res["funding_rate_pct"] = round(fr_val, 4)
+            res["next_funding_pct"] = round(nfr_val, 4)
+            res["valid"] = True
+            res["source"] = "OKX SWAP"
+        oi_data = _http_get_json(f"https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId={urllib.parse.quote(inst_okx)}", timeout=3.5)
+        oi_rows = oi_data.get("data") or []
+        if oi_rows:
+            res["oi_usd"] = round(float(oi_rows[0].get("oiUsd") or 0.0), 0)
+            res["oi_coins"] = round(float(oi_rows[0].get("oiCcy") or 0.0), 2)
+    except Exception:
+        pass
+
+    if not res["valid"]:
+        try:
+            by_sym = f"{s}USDT"
+            b_data = _http_get_json(f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={urllib.parse.quote(by_sym)}", timeout=3.5)
+            b_rows = ((b_data.get("result") or {}).get("list") or [])
+            if b_rows:
+                fr_val = float(b_rows[0].get("fundingRate") or 0.0) * 100.0
+                oi_val = float(b_rows[0].get("openInterestValue") or 0.0)
+                oi_c = float(b_rows[0].get("openInterest") or 0.0)
+                res.update({
+                    "valid": True,
+                    "funding_rate_pct": round(fr_val, 4),
+                    "next_funding_pct": round(fr_val, 4),
+                    "oi_usd": round(oi_val, 0),
+                    "oi_coins": round(oi_c, 2),
+                    "source": "Bybit Linear"
+                })
+        except Exception:
+            pass
+
+    if res["valid"]:
+        fr = res["funding_rate_pct"]
+        if fr <= -0.015:
+            res["edge_label"] = f"🔥 ショート踏み上げ燃料あり (FR {fr:+.4f}% / 現物買い追い風)"
+            res["edge_color"] = "#10b981"
+            res["bias_adj"] = 0.0045
+        elif fr >= 0.05:
+            res["edge_label"] = f"⚠️ ロング過熱・清算狩り警戒 (FR {fr:+.4f}% / 飛びつき厳禁)"
+            res["edge_color"] = "#ef4444"
+            res["bias_adj"] = -0.0040
+        elif fr < 0.0:
+            res["edge_label"] = f"🟢 売り方偏重・踏み上げ余地 (FR {fr:+.4f}%)"
+            res["edge_color"] = "#6ee7b7"
+            res["bias_adj"] = 0.0020
+        else:
+            res["edge_label"] = f"⚖️ 需給バランス健全 (FR {fr:+.4f}%)"
+            res["edge_color"] = "#38bdf8"
+            res["bias_adj"] = 0.0
+    return res
+
 def _fetch_okx_ohlcv(sym: str, interval: str, limit: int) -> pd.DataFrame:
     bar_map = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1H", "1d": "1Dutc", "1wk": "1Wutc"}
     bar = bar_map.get(interval, "5m")
     inst_id = f"{normalize_symbol(sym)}-USDT"
     all_rows = []
     after_ts = ""
-    remain = min(int(limit), 600)
+    remain = min(int(limit), 900)
     while remain > 0:
         batch = min(remain, 300)
         q = f"instId={urllib.parse.quote(inst_id)}&bar={bar}&limit={batch}"
@@ -696,7 +769,7 @@ def _fetch_bybit_ohlcv(sym: str, interval: str, limit: int) -> pd.DataFrame:
     bar_map = {"1m": "1", "5m": "5", "15m": "15", "1h": "60", "1d": "D", "1wk": "W"}
     bar = bar_map.get(interval, "5")
     symbol = f"{normalize_symbol(sym)}USDT"
-    q = f"category=spot&symbol={urllib.parse.quote(symbol)}&interval={bar}&limit={min(int(limit), 500)}"
+    q = f"category=spot&symbol={urllib.parse.quote(symbol)}&interval={bar}&limit={min(int(limit), 700)}"
     data = _http_get_json(f"https://api.bybit.com/v5/market/kline?{q}", timeout=5.0)
     rows = ((data.get("result") or {}).get("list") or [])
     if not rows:
@@ -742,13 +815,17 @@ def fetch_crypto_ohlcv(sym: str, interval: str = "5m", limit: int = 300) -> pd.D
             continue
     return pd.DataFrame()
 
-@st.cache_data(ttl=20)
+@st.cache_data(ttl=12)
 def fetch_crypto_5m_cached(sym: str, limit: int = 300) -> pd.DataFrame:
     return fetch_crypto_ohlcv(sym, "5m", limit)
 
-@st.cache_data(ttl=15)
+@st.cache_data(ttl=12)
 def fetch_crypto_1m_cached(sym: str, limit: int = 120) -> pd.DataFrame:
     return fetch_crypto_ohlcv(sym, "1m", limit)
+
+@st.cache_data(ttl=45)
+def fetch_crypto_15m_cached(sym: str, limit: int = 600) -> pd.DataFrame:
+    return fetch_crypto_ohlcv(sym, "15m", limit)
 
 @st.cache_data(ttl=600)
 def fetch_crypto_1d_cached(sym: str, limit: int = 365) -> pd.DataFrame:
@@ -760,7 +837,6 @@ def fetch_crypto_1wk_cached(sym: str, limit: int = 260) -> pd.DataFrame:
 
 @st.cache_data(ttl=90)
 def fetch_exchange_spot_tickers() -> list:
-    """OKX（失敗時Bybit）から全USDT現物ティッカーの24h騰落率・売買代金を取得（サバイバル発掘用）"""
     out = []
     stable_exclude = {"USDC", "USDT", "DAI", "FDUSD", "TUSD", "USDE", "EURC", "PYUSD", "USTC", "BUSD"}
     try:
@@ -804,7 +880,6 @@ def fetch_exchange_spot_tickers() -> list:
 
 @st.cache_data(ttl=120)
 def fetch_crypto_news_feed(query_sym: str = "") -> list:
-    """日英暗号資産ニュースRSSを取得"""
     urls = []
     if query_sym:
         s = normalize_symbol(query_sym)
@@ -887,7 +962,7 @@ def load_symbol_intel(sym: str) -> dict:
 def sync_lab_to_shared(sym: str, lab_item: dict, council_turns: list = None, persist: bool = True) -> dict:
     s = normalize_symbol(sym)
     cur = dict(load_symbol_intel(s))
-    cur["schema_version"] = 1
+    cur["schema_version"] = 2
     cur["symbol"] = s
     cur["lab_full"] = lab_item
     if isinstance(council_turns, list):
@@ -901,7 +976,7 @@ def sync_lab_to_shared(sym: str, lab_item: dict, council_turns: list = None, per
 def sync_dd_to_shared(sym: str, dd_result: dict, persist: bool = True) -> dict:
     s = normalize_symbol(sym)
     cur = dict(load_symbol_intel(s))
-    cur["schema_version"] = 1
+    cur["schema_version"] = 2
     cur["symbol"] = s
     cur["dd_result"] = dd_result
     cur["dd_updated_at"] = now_jst().strftime("%Y-%m-%d %H:%M:%S")
