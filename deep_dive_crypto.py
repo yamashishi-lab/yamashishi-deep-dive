@@ -1097,7 +1097,7 @@ def _build_crypto_trajectory(
                 dir_map[sl_k] = 1 if cl_s >= op_s else -1
 
     # 最新1分足価格を現在スロットの末尾へ即時アンカー反映（15分スロット確定待ちを解消）
-    cur_slot_str = utc_now.floor("15min").strftime("%H:%M")
+       cur_slot_str = f"{utc_now.hour:02d}:{(utc_now.minute // 15) * 15:02d}"
     if cur_slot_str in base_slots and live_1m_px > 0:
         actual_map[cur_slot_str] = round_crypto_px(live_1m_px)
         if cur_slot_str not in vwap_map:
