@@ -1,4 +1,5 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import yfinance as yf
 import pandas as pd
 import numpy as np
@@ -21,6 +22,63 @@ def now_utc() -> datetime:
 
 
 # =========================================================================
+# 0. 全画面遷移・強制ページ最上部スクロールJSヘルパー（Android/iOS/PC完全対応）
+# =========================================================================
+def inject_force_scroll_top_js(trig_ts: int):
+    """ボタン遷移・タブ切替時に全スクロールコンテナを0/60/180/420msで確実に最上部へ戻す"""
+    try:
+        ts_val = int(trig_ts or 0)
+    except Exception:
+        ts_val = 0
+    if ts_val <= 0:
+        return
+
+    js_code = f"""<script>
+    (function() {{
+        try {{
+            var pWin = window.parent;
+            var pDoc = pWin.document;
+            var trig = {ts_val};
+            if (pWin._lastYamaScrollTs === trig) return;
+            pWin._lastYamaScrollTs = trig;
+
+            function forceTopOnce() {{
+                try {{ pWin.scrollTo({{ top: 0, left: 0, behavior: 'instant' }}); }} catch (e) {{}}
+                try {{ pDoc.documentElement.scrollTop = 0; }} catch (e) {{}}
+                try {{ pDoc.body.scrollTop = 0; }} catch (e) {{}}
+                var sels = [
+                    'section.main',
+                    'section[data-testid="stMain"]',
+                    '[data-testid="stAppViewContainer"]',
+                    '[data-testid="stMainBlockContainer"]',
+                    'div.main'
+                ];
+                for (var i = 0; i < sels.length; i++) {{
+                    var els = pDoc.querySelectorAll(sels[i]);
+                    for (var j = 0; j < els.length; j++) {{
+                        try {{
+                            els[j].scrollTop = 0;
+                            if (els[j].scrollTo) els[j].scrollTo({{ top: 0, left: 0, behavior: 'instant' }});
+                        }} catch (e) {{}}
+                    }}
+                }}
+                var anchor = pDoc.getElementById('page_top_anchor');
+                if (anchor && anchor.scrollIntoView) {{
+                    try {{ anchor.scrollIntoView({{ block: 'start', behavior: 'instant' }}); }} catch (e) {{}}
+                }}
+            }}
+
+            forceTopOnce();
+            setTimeout(forceTopOnce, 60);
+            setTimeout(forceTopOnce, 180);
+            setTimeout(forceTopOnce, 420);
+        }} catch (err) {{}}
+    }})();
+    </script>"""
+    components.html(js_code, height=0)
+
+
+# =========================================================================
 # 1. エラーログ ＆ シークレット・永続化基盤 (SQLite + Supabase サーキットブレーカー)
 # =========================================================================
 _ERROR_LOCK = threading.RLock()
@@ -32,7 +90,7 @@ DB_SQLITE_PATH = "yamashishi_crypto_core.db"
 _DB_LOCK = threading.RLock()
 _MEM_CACHE = {}
 _MEM_HASH_CACHE = {}
-_SUPABASE_FAIL_UNTIL = 0.0
+_SUPABASE_CB_UNTIL = 0.0  # Supabase通信失敗時のサーキットブレーカー解除時刻
 
 
 def _safe_get_env_or_secret(k: str) -> str:
@@ -76,8 +134,8 @@ ADMIN_PASS = (_safe_get_env_or_secret("ADMIN_PASS") or secrets.token_hex(16)).st
 
 
 def _get_supabase_config() -> tuple:
-    global _SUPABASE_FAIL_UNTIL
-    if time.time() < _SUPABASE_FAIL_UNTIL:
+    global _SUPABASE_CB_UNTIL
+    if time.time() < _SUPABASE_CB_UNTIL:
         return "", ""
     sb_url = _safe_get_env_or_secret("SUPABASE_URL").rstrip("/")
     sb_key = (
@@ -90,12 +148,8 @@ def _get_supabase_config() -> tuple:
     return "", ""
 
 
-def _mark_supabase_down():
-    global _SUPABASE_FAIL_UNTIL
-    _SUPABASE_FAIL_UNTIL = time.time() + 60.0
-
-
 def _supabase_rest_get(key: str):
+    global _SUPABASE_CB_UNTIL
     sb_url, sb_key = _get_supabase_config()
     if not sb_url or not sb_key:
         return False, None
@@ -107,7 +161,7 @@ def _supabase_rest_get(key: str):
                 "apikey": sb_key,
                 "Authorization": f"Bearer {sb_key}",
                 "Accept": "application/json",
-                "User-Agent": "YamashishiCryptoLab/4.0"
+                "User-Agent": "YamashishiCryptoLab/4.5"
             },
             method="GET"
         )
@@ -118,11 +172,12 @@ def _supabase_rest_get(key: str):
                 parsed = json.loads(raw_val) if isinstance(raw_val, str) else raw_val
                 return True, parsed
     except Exception:
-        _mark_supabase_down()
+        _SUPABASE_CB_UNTIL = time.time() + 60.0
     return False, None
 
 
 def _supabase_rest_upsert(key: str, val) -> bool:
+    global _SUPABASE_CB_UNTIL
     sb_url, sb_key = _get_supabase_config()
     if not sb_url or not sb_key:
         return False
@@ -141,14 +196,14 @@ def _supabase_rest_upsert(key: str, val) -> bool:
                 "Authorization": f"Bearer {sb_key}",
                 "Content-Type": "application/json",
                 "Prefer": "resolution=merge-duplicates,return=minimal",
-                "User-Agent": "YamashishiCryptoLab/4.0"
+                "User-Agent": "YamashishiCryptoLab/4.5"
             },
             method="POST"
         )
-        with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=2.5) as resp:
+        with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=3.0) as resp:
             return 200 <= int(getattr(resp, "status", 200)) < 300
     except Exception:
-        _mark_supabase_down()
+        _SUPABASE_CB_UNTIL = time.time() + 60.0
         return False
 
 
@@ -234,18 +289,6 @@ def db_get(key: str, default_val):
     with _DB_LOCK:
         if key in _MEM_CACHE:
             return copy.deepcopy(_MEM_CACHE[key])
-        try:
-            with get_db_cursor() as cur:
-                cur.execute("SELECT val FROM kv_store WHERE key = ?", (key,))
-                row = cur.fetchone()
-                if row:
-                    val = json.loads(row[0])
-                    _MEM_CACHE[key] = copy.deepcopy(val)
-                    _MEM_HASH_CACHE[key] = hashlib.md5(str(row[0]).encode("utf-8")).hexdigest()
-                    return copy.deepcopy(val)
-        except Exception as e:
-            record_system_error(f"db_get:{key}", e)
-
         sb_ok, sb_val = _supabase_rest_get(key)
         if sb_ok:
             _MEM_CACHE[key] = copy.deepcopy(sb_val)
@@ -261,7 +304,19 @@ def db_get(key: str, default_val):
             except Exception:
                 pass
             return copy.deepcopy(sb_val)
-
+        try:
+            with get_db_cursor() as cur:
+                cur.execute("SELECT val FROM kv_store WHERE key = ?", (key,))
+                row = cur.fetchone()
+                if row:
+                    val = json.loads(row[0])
+                    _MEM_CACHE[key] = copy.deepcopy(val)
+                    _MEM_HASH_CACHE[key] = hashlib.md5(str(row[0]).encode("utf-8")).hexdigest()
+                    if _get_supabase_config()[0]:
+                        threading.Thread(target=_supabase_rest_upsert, args=(key, val), daemon=True).start()
+                    return copy.deepcopy(val)
+        except Exception as e:
+            record_system_error(f"db_get:{key}", e)
         _MEM_CACHE[key] = copy.deepcopy(default_val)
         return copy.deepcopy(default_val)
 
@@ -301,7 +356,7 @@ init_sqlite_db()
 
 
 # =========================================================================
-# 2. 暗号化・認証・Gemini API（3段階認証フォールバック＋接続テスト完全維持）
+# 2. 暗号化・認証・Gemini API（3段階認証フォールバック＋接続テスト）
 # =========================================================================
 GEMINI_MODELS = [
     "gemini-3-flash-preview",
@@ -436,7 +491,7 @@ def _gemini_safety_settings() -> list:
 
 
 def _gemini_headers(api_key: str = "", use_bearer: bool = False) -> dict:
-    h = {"Content-Type": "application/json", "User-Agent": "YamashishiCryptoLab/4.0"}
+    h = {"Content-Type": "application/json", "User-Agent": "YamashishiCryptoLab/4.5"}
     clean_k_val = sanitize_api_key(api_key)
     if clean_k_val:
         if use_bearer:
@@ -661,7 +716,7 @@ def verify_pin(stored: str, in_pin: str, em: str = "") -> bool:
 def get_raw_header_fp() -> str:
     try:
         h = {str(k).lower(): str(v) for k, v in dict(getattr(st.context, "headers", {}) or {}).items()}
-        raw = f"{h.get('user-agent','')}|{h.get('accept-language','')}|{h.get('sec-ch-ua-platform','')}"
+        raw = f"{h.get('user-agent', '')}|{h.get('accept-language', '')}|{h.get('sec-ch-ua-platform', '')}"
     except Exception:
         raw = "default_env"
     return hashlib.sha256(raw.encode()).hexdigest()[:12].upper()
@@ -677,7 +732,7 @@ def get_client_fp() -> str:
 
 
 # =========================================================================
-# 3. 動的有効数字丸め ＆ フォーマット
+# 3. 動的有効数字丸め（PEPE/SHIB/BONK等超低価格コイン完全対応）＆ フォーマット
 # =========================================================================
 def round_crypto_px(val: float) -> float:
     if val is None or (isinstance(val, float) and (np.isnan(val) or not math.isfinite(val))):
@@ -757,32 +812,32 @@ CRYPTO_GENRES = [
 CRYPTO_STYLE_SPEC = {
     "スキャルピング": {
         "pfx": "スキャルピング", "tf": "5m", "max_hold_days": 1,
-        "atr_sl_mult": 0.45, "sl_min_pct": 0.006, "sl_max_pct": 0.030,
-        "rr_mult": 1.8, "tp_min_pct": 0.011, "tp_max_pct": 0.060,
+        "atr_sl_mult": 0.45, "sl_min_pct": 0.006, "sl_max_pct": 0.025,
+        "rr_mult": 1.8, "tp_min_pct": 0.011, "tp_max_pct": 0.050,
         "lot_mul": 1.35, "w": (1.3, 1.2, 2.4, 0.7, 0.3),
         "dur": "5分足確定後次バー始値約定 → 数時間〜24時間以内完結",
         "beg_title": "現物スキャルピング実戦講座"
     },
     "デイトレード": {
         "pfx": "デイトレード", "tf": "5m", "max_hold_days": 1,
-        "atr_sl_mult": 0.75, "sl_min_pct": 0.010, "sl_max_pct": 0.045,
-        "rr_mult": 2.0, "tp_min_pct": 0.020, "tp_max_pct": 0.095,
+        "atr_sl_mult": 0.75, "sl_min_pct": 0.010, "sl_max_pct": 0.038,
+        "rr_mult": 2.0, "tp_min_pct": 0.020, "tp_max_pct": 0.080,
         "lot_mul": 1.25, "w": (1.45, 1.55, 1.30, 1.15, 0.65),
         "dur": "UTC日足切替(JST 9:00)〜当日セッション完結",
         "beg_title": "現物デイトレード実戦講座"
     },
     "スイングトレード": {
         "pfx": "スイングトレード", "tf": "1d", "max_hold_days": 10,
-        "atr_sl_mult": 1.5, "sl_min_pct": 0.040, "sl_max_pct": 0.110,
-        "atr_tp_mult": 3.2, "rr_mult": 2.15, "tp_min_pct": 0.080, "tp_max_pct": 0.280,
+        "atr_sl_mult": 1.5, "sl_min_pct": 0.040, "sl_max_pct": 0.095,
+        "atr_tp_mult": 3.2, "tp_min_pct": 0.080, "tp_max_pct": 0.250,
         "lot_mul": 1.0, "w": (1.7, 1.9, 0.9, 2.2, 1.3),
         "dur": "日足押し目確定翌UTC始値約定 → 最大10日保有",
         "beg_title": "現物スイングトレード実戦講座"
     },
     "バイ＆ホールド": {
         "pfx": "バイ＆ホールド", "tf": "1d", "max_hold_days": 20,
-        "atr_sl_mult": 2.4, "sl_min_pct": 0.080, "sl_max_pct": 0.200,
-        "atr_tp_mult": 5.0, "rr_mult": 2.25, "tp_min_pct": 0.160, "tp_max_pct": 0.500,
+        "atr_sl_mult": 2.4, "sl_min_pct": 0.080, "sl_max_pct": 0.180,
+        "atr_tp_mult": 5.0, "tp_min_pct": 0.160, "tp_max_pct": 0.450,
         "lot_mul": 0.85, "w": (0.8, 1.2, 0.4, 1.6, 2.8),
         "dur": "週足・日足岩盤支持帯で2回分割時間分散 → 中長期保有",
         "beg_title": "現物中長期ホールド実戦講座"
@@ -878,21 +933,9 @@ def get_crypto_session_regime() -> dict:
 
 
 # =========================================================================
-# 5. リアルデータ一括取得パイプライン（1リクエスト一括・レート制限耐性・実板・OI履歴）
+# 5. リアルデータ取得パイプライン（OKX → Bybit → yfinance + 一括FR/OI + 実板深度）
 # =========================================================================
-def _http_get_json(url: str, timeout: float = 5.0):
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-            "Accept": "application/json"
-        }
-    )
-    with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-@st.cache_data(ttl=180)
+@st.cache_data(ttl=120)
 def fetch_usdjpy_rate() -> tuple:
     try:
         df = yf.Ticker("JPY=X").history(period="5d", interval="1d")
@@ -910,268 +953,281 @@ def fetch_usdjpy_rate() -> tuple:
 @st.cache_data(ttl=300)
 def fetch_fear_and_greed() -> dict:
     try:
-        data = _http_get_json("https://api.alternative.me/fng/?limit=2", timeout=4.0)
-        rows = data.get("data") or []
-        if rows:
-            val = int(rows[0].get("value", 50))
-            cls = str(rows[0].get("value_classification", "Neutral"))
-            prev_v = int(rows[1].get("value", val)) if len(rows) >= 2 else val
-            return {"value": val, "label": cls, "diff": val - prev_v}
+        req = urllib.request.Request(
+            "https://api.alternative.me/fng/?limit=2",
+            headers={"User-Agent": "YamashishiCryptoLab/4.5"}
+        )
+        with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=4.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            rows = data.get("data") or []
+            if rows:
+                val = int(rows[0].get("value", 50))
+                cls = str(rows[0].get("value_classification", "Neutral"))
+                prev_v = int(rows[1].get("value", val)) if len(rows) >= 2 else val
+                return {"value": val, "label": cls, "diff": val - prev_v}
     except Exception:
         pass
     return {"value": 50, "label": "Neutral", "diff": 0}
 
 
+def _http_get_json(url: str, timeout: float = 4.5):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            "Accept": "application/json"
+        }
+    )
+    with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _format_deriv_edge(fr_val: float, next_fr: float, oi_usd: float, oi_coins: float, source: str, basis_pct: float = 0.0, oi_chg_4h: float = 0.0) -> dict:
+    res = {
+        "valid": True,
+        "funding_rate_pct": round(fr_val, 4),
+        "next_funding_pct": round(next_fr, 4),
+        "oi_usd": round(oi_usd, 0),
+        "oi_coins": round(oi_coins, 2),
+        "basis_pct": round(basis_pct, 3),
+        "oi_chg_4h_pct": round(oi_chg_4h, 2),
+        "source": source,
+        "edge_label": f"⚖️ 需給バランス健全 (FR {fr_val:+.4f}%)",
+        "edge_color": "#38bdf8",
+        "bias_adj": 0.0,
+    }
+    if fr_val <= -0.015:
+        res["edge_label"] = f"🔥 ショート踏み上げ燃料あり (FR {fr_val:+.4f}% / 現物買い追い風)"
+        res["edge_color"] = "#10b981"
+        res["bias_adj"] = 0.0045
+    elif fr_val >= 0.05:
+        res["edge_label"] = f"⚠️ ロング過熱・清算狩り警戒 (FR {fr_val:+.4f}% / 飛びつき厳禁)"
+        res["edge_color"] = "#ef4444"
+        res["bias_adj"] = -0.0040
+    elif fr_val < 0.0:
+        res["edge_label"] = f"🟢 売り方偏重・踏み上げ余地 (FR {fr_val:+.4f}%)"
+        res["edge_color"] = "#6ee7b7"
+        res["bias_adj"] = 0.0020
+    return res
+
+
 @st.cache_data(ttl=60)
 def fetch_all_derivatives_bulk() -> dict:
-    """1〜2リクエストで全銘柄のFR・OI・Mark/Indexベーシスを一括取得する高速エンジン"""
+    """1リクエストで全銘柄のFR・OI・ベーシスを一括取得（スキャン高速化の要）"""
     bulk = {}
-    # 1) Bybit Linear 一括ティッカー（全銘柄のFR, OI, MarkPrice, IndexPriceを1通信で取得）
+    # 1. Bybit Linear Tickers（1回の通信で全銘柄のFR・OI・Mark/Index価格を一括取得可能）
     try:
-        b_data = _http_get_json("https://api.bybit.com/v5/market/tickers?category=linear", timeout=5.0)
+        b_data = _http_get_json("https://api.bybit.com/v5/market/tickers?category=linear", timeout=4.5)
         for r in ((b_data.get("result") or {}).get("list") or []):
             inst = str(r.get("symbol", ""))
             if not inst.endswith("USDT"):
                 continue
             sym = inst[:-4]
-            if not sym or len(sym) > 12:
-                continue
-            fr_raw = r.get("fundingRate")
-            if fr_raw in (None, ""):
-                continue
-            fr_pct = float(fr_raw) * 100.0
-            oi_usd = float(r.get("openInterestValue") or 0.0)
-            oi_coins = float(r.get("openInterest") or 0.0)
-            mark_p = float(r.get("markPrice") or r.get("lastPrice") or 0.0)
-            idx_p = float(r.get("indexPrice") or mark_p)
-            basis_pct = ((mark_p - idx_p) / idx_p * 100.0) if idx_p > 0 else 0.0
-            fr_apr = fr_pct * 3.0 * 365.0
-            bulk[sym] = {
-                "valid": True,
-                "funding_rate_pct": round(fr_pct, 4),
-                "next_funding_pct": round(fr_pct, 4),
-                "fr_apr_pct": round(fr_apr, 1),
-                "oi_usd": round(oi_usd, 0),
-                "oi_coins": round(oi_coins, 2),
-                "mark_px": mark_p,
-                "index_px": idx_p,
-                "basis_pct": round(basis_pct, 3),
-                "source": "Bybit Linear",
-            }
+            fr_v = float(r.get("fundingRate") or 0.0) * 100.0
+            oi_u = float(r.get("openInterestValue") or 0.0)
+            oi_c = float(r.get("openInterest") or 0.0)
+            mark_p = float(r.get("markPrice") or 0.0)
+            idx_p = float(r.get("indexPrice") or 0.0)
+            basis = ((mark_p - idx_p) / idx_p * 100.0) if idx_p > 0 and mark_p > 0 else 0.0
+            bulk[sym] = _format_deriv_edge(fr_v, fr_v, oi_u, oi_c, "Bybit Linear Bulk", basis_pct=basis)
     except Exception:
         pass
 
-    # 2) OKX SWAP OI 一括補完（1通信）
+    # 2. OKX Open Interest 一括補完（Bybit未上場・補完用）
     try:
-        oi_data = _http_get_json("https://www.okx.com/api/v5/public/open-interest?instType=SWAP", timeout=5.0)
-        for r in (oi_data.get("data") or []):
+        o_data = _http_get_json("https://www.okx.com/api/v5/public/open-interest?instType=SWAP", timeout=4.0)
+        for r in (o_data.get("data") or []):
             inst = str(r.get("instId", ""))
             if not inst.endswith("-USDT-SWAP"):
                 continue
             sym = inst.replace("-USDT-SWAP", "")
             oi_u = float(r.get("oiUsd") or 0.0)
             oi_c = float(r.get("oiCcy") or 0.0)
-            if sym in bulk:
-                if oi_u > bulk[sym]["oi_usd"]:
-                    bulk[sym]["oi_usd"] = round(oi_u, 0)
-                    bulk[sym]["oi_coins"] = round(oi_c, 2)
-                    bulk[sym]["source"] = "Bybit+OKX"
-            else:
-                bulk[sym] = {
-                    "valid": True,
-                    "funding_rate_pct": 0.0,
-                    "next_funding_pct": 0.0,
-                    "fr_apr_pct": 0.0,
-                    "oi_usd": round(oi_u, 0),
-                    "oi_coins": round(oi_c, 2),
-                    "mark_px": 0.0,
-                    "index_px": 0.0,
-                    "basis_pct": 0.0,
-                    "source": "OKX SWAP",
-                }
+            if sym not in bulk:
+                bulk[sym] = _format_deriv_edge(0.0, 0.0, oi_u, oi_c, "OKX SWAP Bulk")
+            elif bulk[sym]["oi_usd"] <= 0 and oi_u > 0:
+                bulk[sym]["oi_usd"] = round(oi_u, 0)
+                bulk[sym]["oi_coins"] = round(oi_c, 2)
     except Exception:
         pass
-
-    for sym, d in bulk.items():
-        fr = d["funding_rate_pct"]
-        apr = d["fr_apr_pct"]
-        basis = d["basis_pct"]
-        if fr <= -0.015:
-            d["edge_label"] = f"🔥 ショート踏み上げ燃料 (FR {fr:+.4f}% / 年率{apr:+.0f}% / ベーシス{basis:+.2f}%)"
-            d["edge_color"] = "#10b981"
-            d["bias_adj"] = 0.0045
-        elif fr >= 0.05:
-            d["edge_label"] = f"⚠️ ロング過熱・清算狩り警戒 (FR {fr:+.4f}% / 年率{apr:+.0f}%)"
-            d["edge_color"] = "#ef4444"
-            d["bias_adj"] = -0.0045
-        elif fr < 0.0:
-            d["edge_label"] = f"🟢 売り方偏重・スクイーズ余地 (FR {fr:+.4f}% / ベーシス{basis:+.2f}%)"
-            d["edge_color"] = "#6ee7b7"
-            d["bias_adj"] = 0.0020
-        else:
-            d["edge_label"] = f"⚖️ 需給バランス健全 (FR {fr:+.4f}% / 年率{apr:+.0f}%)"
-            d["edge_color"] = "#38bdf8"
-            d["bias_adj"] = 0.0
     return bulk
 
 
+@st.cache_data(ttl=30)
 def fetch_crypto_derivatives_metrics(sym: str) -> dict:
     s = normalize_symbol(sym)
-    bulk = fetch_all_derivatives_bulk()
-    if s in bulk:
-        return dict(bulk[s])
-    return {
+    res = {
         "valid": False,
         "funding_rate_pct": 0.0,
         "next_funding_pct": 0.0,
-        "fr_apr_pct": 0.0,
         "oi_usd": 0.0,
         "oi_coins": 0.0,
         "basis_pct": 0.0,
+        "oi_chg_4h_pct": 0.0,
         "source": "-",
-        "edge_label": "現物主導・先物データなし",
+        "edge_label": "FR/OIデータ取得待機",
         "edge_color": "#94a3b8",
         "bias_adj": 0.0,
     }
-
-
-@st.cache_data(ttl=120)
-def fetch_crypto_oi_quadrant(sym: str, price_4h_chg_pct: float = 0.0) -> dict:
-    """過去4時間のOI変化率と価格変化率から4象限需給を判定（Deep Dive・フォーカス専用）"""
-    s = normalize_symbol(sym)
-    oi_chg_4h = 0.0
-    valid = False
+    inst_okx = f"{s}-USDT-SWAP"
     try:
-        by_sym = f"{s}USDT"
-        q = f"category=linear&symbol={urllib.parse.quote(by_sym)}&intervalTime=1h&limit=6"
-        data = _http_get_json(f"https://api.bybit.com/v5/market/open-interest?{q}", timeout=4.0)
-        rows = ((data.get("result") or {}).get("list") or [])
-        if len(rows) >= 4:
-            # Bybitは新しい順
-            oi_now = float(rows[0].get("openInterest") or 0.0)
-            oi_old = float(rows[min(4, len(rows) - 1)].get("openInterest") or 0.0)
-            if oi_old > 0 and oi_now > 0:
-                oi_chg_4h = round((oi_now - oi_old) / oi_old * 100.0, 2)
-                valid = True
+        fr_data = _http_get_json(f"https://www.okx.com/api/v5/public/funding-rate?instId={urllib.parse.quote(inst_okx)}", timeout=3.0)
+        fr_rows = fr_data.get("data") or []
+        if fr_rows:
+            fr_val = float(fr_rows[0].get("fundingRate") or 0.0) * 100.0
+            nfr_val = float(fr_rows[0].get("nextFundingRate") or fr_rows[0].get("fundingRate") or 0.0) * 100.0
+            oi_u, oi_c = 0.0, 0.0
+            try:
+                oi_data = _http_get_json(f"https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId={urllib.parse.quote(inst_okx)}", timeout=2.5)
+                oi_rows = oi_data.get("data") or []
+                if oi_rows:
+                    oi_u = float(oi_rows[0].get("oiUsd") or 0.0)
+                    oi_c = float(oi_rows[0].get("oiCcy") or 0.0)
+            except Exception:
+                pass
+            res = _format_deriv_edge(fr_val, nfr_val, oi_u, oi_c, "OKX SWAP")
     except Exception:
         pass
 
-    if not valid:
-        return {
-            "valid": False,
-            "oi_chg_4h": 0.0,
-            "price_chg_4h": round(price_4h_chg_pct, 2),
-            "quadrant": "均衡レンジ",
-            "signal": "現物板とVWAP基準で判断",
-            "color": "#94a3b8",
-            "score_adj": 0.0,
-        }
+    if not res["valid"]:
+        try:
+            by_sym = f"{s}USDT"
+            b_data = _http_get_json(f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={urllib.parse.quote(by_sym)}", timeout=3.0)
+            b_rows = ((b_data.get("result") or {}).get("list") or [])
+            if b_rows:
+                fr_val = float(b_rows[0].get("fundingRate") or 0.0) * 100.0
+                oi_val = float(b_rows[0].get("openInterestValue") or 0.0)
+                oi_c = float(b_rows[0].get("openInterest") or 0.0)
+                mark_p = float(b_rows[0].get("markPrice") or 0.0)
+                idx_p = float(b_rows[0].get("indexPrice") or 0.0)
+                basis = ((mark_p - idx_p) / idx_p * 100.0) if idx_p > 0 and mark_p > 0 else 0.0
+                res = _format_deriv_edge(fr_val, fr_val, oi_val, oi_c, "Bybit Linear", basis_pct=basis)
+        except Exception:
+            pass
 
-    p_up = price_4h_chg_pct >= 0.25
-    p_dn = price_4h_chg_pct <= -0.25
-    o_up = oi_chg_4h >= 0.6
-    o_dn = oi_chg_4h <= -0.6
-
-    if p_up and o_up:
-        q_lbl, sig, col, adj = "① 価格↑ × OI↑【新規ロング流入】", "本物の資金流入トレンド・現物買い最強追い風", "#10b981", 4.5
-    elif p_up and o_dn:
-        q_lbl, sig, col, adj = "② 価格↑ × OI↓【ショートカバー主体】", "踏み上げ買い戻し中心・高値飛びつき注意", "#fde047", 0.5
-    elif p_dn and o_up:
-        q_lbl, sig, col, adj = "③ 価格↓ × OI↑【新規ショート積み上げ】", "底打ち反転時の特大スクイーズ燃料蓄積", "#38bdf8", 2.0
-    elif p_dn and o_dn:
-        q_lbl, sig, col, adj = "④ 価格↓ × OI↓【ロング清算・投げ一巡】", "強制ロスカット一巡後の現物拾い場予兆", "#c084fc", 1.0
-    else:
-        q_lbl, sig, col, adj = "⚖️ OI・価格均衡【エネルギー充填期】", "次のブレイク待ち・VWAP引きつけ", "#94a3b8", 0.0
-
-    return {
-        "valid": True,
-        "oi_chg_4h": oi_chg_4h,
-        "price_chg_4h": round(price_4h_chg_pct, 2),
-        "quadrant": q_lbl,
-        "signal": sig,
-        "color": col,
-        "score_adj": adj,
-    }
+    # 4時間OI変化率の取得（Deep Dive / フォーカス時の4象限判定用）
+    if res["valid"]:
+        try:
+            oi_h = _http_get_json(f"https://api.bybit.com/v5/market/open-interest?category=linear&symbol={urllib.parse.quote(s + 'USDT')}&intervalTime=1h&limit=6", timeout=2.5)
+            o_list = ((oi_h.get("result") or {}).get("list") or [])
+            if len(o_list) >= 5:
+                oi_now = float(o_list[0].get("openInterest") or 0.0)
+                oi_4h = float(o_list[4].get("openInterest") or 0.0)
+                if oi_4h > 0:
+                    res["oi_chg_4h_pct"] = round((oi_now - oi_4h) / oi_4h * 100.0, 2)
+        except Exception:
+            pass
+    return res
 
 
 @st.cache_data(ttl=15)
 def fetch_orderbook_depth(sym: str, depth: int = 40) -> dict:
-    """OKX/Bybit 実板オーダーブック解析（±1%/±2%板厚偏り・最強買い壁・最強売り壁）"""
+    """現物板の買い壁・売り壁・±1.5%圏内板不均衡率を解析（OKX → Bybit自動フェイルオーバー）"""
     s = normalize_symbol(sym)
-    bids, asks, src = [], [], "-"
+    bids, asks, src = [], [], ""
     try:
-        inst = f"{s}-USDT"
-        data = _http_get_json(f"https://www.okx.com/api/v5/market/books?instId={urllib.parse.quote(inst)}&sz={min(int(depth), 50)}", timeout=3.5)
-        rows = data.get("data") or []
+        d = _http_get_json(f"https://www.okx.com/api/v5/market/books?instId={urllib.parse.quote(s + '-USDT')}&sz={min(int(depth), 100)}", timeout=3.0)
+        rows = d.get("data") or []
         if rows:
-            bids = [(float(x[0]), float(x[1])) for x in (rows[0].get("bids") or []) if float(x[0]) > 0 and float(x[1]) > 0]
-            asks = [(float(x[0]), float(x[1])) for x in (rows[0].get("asks") or []) if float(x[0]) > 0 and float(x[1]) > 0]
-            if bids and asks:
-                src = "OKX Spot Book"
+            bids = [(float(x[0]), float(x[1])) for x in rows[0].get("bids", []) if float(x[0]) > 0 and float(x[1]) > 0]
+            asks = [(float(x[0]), float(x[1])) for x in rows[0].get("asks", []) if float(x[0]) > 0 and float(x[1]) > 0]
+            src = "OKX Spot Book"
     except Exception:
         pass
 
     if not bids or not asks:
         try:
-            bsym = f"{s}USDT"
-            data = _http_get_json(f"https://api.bybit.com/v5/market/orderbook?category=spot&symbol={urllib.parse.quote(bsym)}&limit={min(int(depth), 50)}", timeout=3.5)
-            res = data.get("result") or {}
-            bids = [(float(x[0]), float(x[1])) for x in (res.get("b") or []) if float(x[0]) > 0 and float(x[1]) > 0]
-            asks = [(float(x[0]), float(x[1])) for x in (res.get("a") or []) if float(x[0]) > 0 and float(x[1]) > 0]
-            if bids and asks:
-                src = "Bybit Spot Book"
+            d = _http_get_json(f"https://api.bybit.com/v5/market/orderbook?category=spot&symbol={urllib.parse.quote(s + 'USDT')}&limit={min(int(depth), 50)}", timeout=3.0)
+            res_b = d.get("result") or {}
+            bids = [(float(x[0]), float(x[1])) for x in res_b.get("b", []) if float(x[0]) > 0 and float(x[1]) > 0]
+            asks = [(float(x[0]), float(x[1])) for x in res_b.get("a", []) if float(x[0]) > 0 and float(x[1]) > 0]
+            src = "Bybit Spot Book"
         except Exception:
             pass
 
     if not bids or not asks:
-        return {"valid": False, "source": "-"}
+        return {"valid": False}
 
-    best_bid = max(p for p, _ in bids)
-    best_ask = min(p for p, _ in asks)
-    mid = (best_bid + best_ask) * 0.5
-    spread_pct = round((best_ask - best_bid) / max(mid, 1e-12) * 100.0, 4)
+    mid = (bids[0][0] + asks[0][0]) * 0.5
+    if mid <= 0:
+        return {"valid": False}
 
-    bid_1pct = sum(p * q for p, q in bids if p >= mid * 0.99)
-    ask_1pct = sum(p * q for p, q in asks if p <= mid * 1.01)
-    bid_2pct = sum(p * q for p, q in bids if p >= mid * 0.98)
-    ask_2pct = sum(p * q for p, q in asks if p <= mid * 1.02)
+    lo_band, hi_band = mid * 0.985, mid * 1.015
+    bid_usd_band = sum(p * q for p, q in bids if p >= lo_band)
+    ask_usd_band = sum(p * q for p, q in asks if p <= hi_band)
+    tot_band = max(bid_usd_band + ask_usd_band, 1.0)
+    imb_pct = round(((bid_usd_band - ask_usd_band) / tot_band) * 100.0, 1)
 
-    tot_1 = max(bid_1pct + ask_1pct, 1.0)
-    tot_2 = max(bid_2pct + ask_2pct, 1.0)
-    imb_1pct = round((bid_1pct / tot_1) * 100.0, 1)
-    imb_2pct = round((bid_2pct / tot_2) * 100.0, 1)
-
-    # 最強買い壁・最強売り壁
-    bid_walls = [(p, p * q) for p, q in bids if p <= mid * 0.9985] or [(p, p * q) for p, q in bids]
-    ask_walls = [(p, p * q) for p, q in asks if p >= mid * 1.0015] or [(p, p * q) for p, q in asks]
-    sup_px, sup_usd = max(bid_walls, key=lambda x: x[1])
-    res_px, res_usd = max(ask_walls, key=lambda x: x[1])
-
-    if imb_2pct >= 62.0:
-        bias_lbl, bias_col = f"🟢 買い板優勢 (Bid {imb_2pct:.0f}% : Ask {100-imb_2pct:.0f}%)", "#10b981"
-    elif imb_2pct <= 38.0:
-        bias_lbl, bias_col = f"🔴 売り板圧迫 (Bid {imb_2pct:.0f}% : Ask {100-imb_2pct:.0f}%)", "#ef4444"
-    else:
-        bias_lbl, bias_col = f"⚖️ 板バランス均衡 (Bid {imb_2pct:.0f}% : Ask {100-imb_2pct:.0f}%)", "#38bdf8"
+    best_bid = max(bids, key=lambda x: x[0] * x[1])
+    best_ask = max(asks, key=lambda x: x[0] * x[1])
 
     return {
         "valid": True,
         "source": src,
-        "mid": round_crypto_px(mid),
-        "spread_pct": spread_pct,
-        "bid_1pct_usd": round(bid_1pct, 0),
-        "ask_1pct_usd": round(ask_1pct, 0),
-        "bid_2pct_usd": round(bid_2pct, 0),
-        "ask_2pct_usd": round(ask_2pct, 0),
-        "imb_1pct": imb_1pct,
-        "imb_2pct": imb_2pct,
-        "support_wall_px": round_crypto_px(sup_px),
-        "support_wall_usd": round(sup_usd, 0),
-        "resist_wall_px": round_crypto_px(res_px),
-        "resist_wall_usd": round(res_usd, 0),
-        "bias_label": bias_lbl,
-        "bias_color": bias_col,
+        "mid_px": round_crypto_px(mid),
+        "imbalance_pct": imb_pct,
+        "bid_band_usd": round(bid_usd_band, 0),
+        "ask_band_usd": round(ask_usd_band, 0),
+        "bid_wall_px": round_crypto_px(best_bid[0]),
+        "bid_wall_usd": round(best_bid[0] * best_bid[1], 0),
+        "ask_wall_px": round_crypto_px(best_ask[0]),
+        "ask_wall_usd": round(best_ask[0] * best_ask[1], 0),
     }
+
+
+def compute_key_levels(df_1d: pd.DataFrame, df_5m: pd.DataFrame, ob: dict = None, liq_zones: list = None, poc_1wk: float = 0.0, asia_high: float = None, asia_low: float = None) -> dict:
+    """MTF重要価格帯（前日高安・週足POC・MA25・Asia高安・実板壁・清算帯）の0.8%以内コンフルエンスを抽出"""
+    levels = []
+    curr_px = 0.0
+    if df_5m is not None and not df_5m.empty:
+        curr_px = float(df_5m["Close"].iloc[-1])
+    elif df_1d is not None and not df_1d.empty:
+        curr_px = float(df_1d["Close"].iloc[-1])
+
+    if df_1d is not None and len(df_1d) >= 2:
+        levels.append({"name": "前日高値(PDH)", "px": round_crypto_px(float(df_1d["High"].iloc[-2])), "type": "RES"})
+        levels.append({"name": "前日安値(PDL)", "px": round_crypto_px(float(df_1d["Low"].iloc[-2])), "type": "SUP"})
+        if len(df_1d) >= 25:
+            levels.append({"name": "日足MA25", "px": round_crypto_px(float(df_1d["Close"].tail(25).mean())), "type": "PIVOT"})
+    if poc_1wk and poc_1wk > 0:
+        levels.append({"name": "週足POC", "px": round_crypto_px(poc_1wk), "type": "PIVOT"})
+    if asia_high and asia_high > 0:
+        levels.append({"name": "Asia高値", "px": round_crypto_px(asia_high), "type": "RES"})
+    if asia_low and asia_low > 0:
+        levels.append({"name": "Asia安値", "px": round_crypto_px(asia_low), "type": "SUP"})
+    if isinstance(ob, dict) and ob.get("valid"):
+        if ob.get("bid_wall_px", 0) > 0:
+            levels.append({"name": "最強買い壁", "px": round_crypto_px(ob["bid_wall_px"]), "type": "SUP"})
+        if ob.get("ask_wall_px", 0) > 0:
+            levels.append({"name": "最強売り壁", "px": round_crypto_px(ob["ask_wall_px"]), "type": "RES"})
+    for lz in (liq_zones or []):
+        mid_z = (float(lz.get("lo", 0)) + float(lz.get("hi", 0))) * 0.5
+        if mid_z > 0:
+            levels.append({"name": lz.get("name", "清算帯"), "px": round_crypto_px(mid_z), "type": "RES" if lz.get("dir") == "UP" else "SUP"})
+
+    levels = [x for x in levels if x["px"] > 0]
+    levels.sort(key=lambda x: x["px"])
+
+    confluences = []
+    used = set()
+    for i in range(len(levels)):
+        if i in used:
+            continue
+        grp = [levels[i]]
+        for j in range(i + 1, len(levels)):
+            if abs(levels[j]["px"] - levels[i]["px"]) / max(levels[i]["px"], 1e-12) <= 0.008:
+                grp.append(levels[j])
+                used.add(j)
+        if len(grp) >= 2:
+            avg_p = round_crypto_px(float(np.mean([g["px"] for g in grp])))
+            side_lbl = "強抵抗帯(RES)" if (curr_px > 0 and avg_p >= curr_px) else "強支持帯(SUP)"
+            confluences.append({
+                "px": avg_p,
+                "side": side_lbl,
+                "count": len(grp),
+                "label": f"🔥 {side_lbl} {fmt_usdt(avg_p)} ({' + '.join(g['name'] for g in grp)})"
+            })
+    return {"levels": levels, "confluences": confluences}
 
 
 def _fetch_okx_ohlcv(sym: str, interval: str, limit: int) -> pd.DataFrame:
@@ -1180,7 +1236,7 @@ def _fetch_okx_ohlcv(sym: str, interval: str, limit: int) -> pd.DataFrame:
     inst_id = f"{normalize_symbol(sym)}-USDT"
     all_rows = []
     after_ts = ""
-    remain = min(int(limit), 600)
+    remain = min(int(limit), 900)
     while remain > 0:
         batch = min(remain, 300)
         q = f"instId={urllib.parse.quote(inst_id)}&bar={bar}&limit={batch}"
@@ -1209,7 +1265,6 @@ def _fetch_okx_ohlcv(sym: str, interval: str, limit: int) -> pd.DataFrame:
     df = pd.DataFrame(recs, columns=["ts", "Open", "High", "Low", "Close", "Volume"]).set_index("ts").sort_index()
     df = df[~df.index.duplicated(keep="last")]
     df.attrs["source"] = "OKX"
-    df.attrs["fetched_at"] = now_jst().strftime("%H:%M:%S")
     return df
 
 
@@ -1217,7 +1272,7 @@ def _fetch_bybit_ohlcv(sym: str, interval: str, limit: int) -> pd.DataFrame:
     bar_map = {"1m": "1", "5m": "5", "15m": "15", "1h": "60", "1d": "D", "1wk": "W"}
     bar = bar_map.get(interval, "5")
     symbol = f"{normalize_symbol(sym)}USDT"
-    q = f"category=spot&symbol={urllib.parse.quote(symbol)}&interval={bar}&limit={min(int(limit), 600)}"
+    q = f"category=spot&symbol={urllib.parse.quote(symbol)}&interval={bar}&limit={min(int(limit), 700)}"
     data = _http_get_json(f"https://api.bybit.com/v5/market/kline?{q}", timeout=4.5)
     rows = ((data.get("result") or {}).get("list") or [])
     if not rows:
@@ -1234,7 +1289,6 @@ def _fetch_bybit_ohlcv(sym: str, interval: str, limit: int) -> pd.DataFrame:
     df = pd.DataFrame(recs, columns=["ts", "Open", "High", "Low", "Close", "Volume"]).set_index("ts").sort_index()
     df = df[~df.index.duplicated(keep="last")]
     df.attrs["source"] = "Bybit"
-    df.attrs["fetched_at"] = now_jst().strftime("%H:%M:%S")
     return df
 
 
@@ -1249,39 +1303,37 @@ def _fetch_yf_crypto_ohlcv(sym: str, interval: str) -> pd.DataFrame:
         df.index = df.index.tz_localize(UTC)
     else:
         df.index = df.index.tz_convert(UTC)
-    df.attrs["source"] = "YF"
-    df.attrs["fetched_at"] = now_jst().strftime("%H:%M:%S")
+    df.attrs["source"] = "YahooFinance"
     return df
 
 
 def fetch_crypto_ohlcv(sym: str, interval: str = "5m", limit: int = 300) -> pd.DataFrame:
     s = normalize_symbol(sym)
-    fns = (
+    for fn in (
         lambda: _fetch_okx_ohlcv(s, interval, limit),
         lambda: _fetch_bybit_ohlcv(s, interval, limit),
         lambda: _fetch_yf_crypto_ohlcv(s, interval),
-    )
-    for idx_fn, fn in enumerate(fns):
+    ):
         try:
             df = fn()
             if df is not None and not df.empty and len(df) >= 5:
                 return df
         except urllib.error.HTTPError as he:
-            if he.code == 429 and idx_fn == 0:
-                time.sleep(0.12)
-            continue
+            if he.code == 429:
+                # HTTP 429 レート制限時は即座にセカンダリ取引所へフェイルオーバー
+                continue
         except Exception:
             continue
     return pd.DataFrame()
 
 
-@st.cache_data(ttl=45)
-def fetch_crypto_5m_cached(sym: str, limit: int = 300) -> pd.DataFrame:
-    return fetch_crypto_ohlcv(sym, "5m", limit)
-
-
 @st.cache_data(ttl=15)
-def fetch_crypto_1m_cached(sym: str, limit: int = 110) -> pd.DataFrame:
+def fetch_crypto_5m_cached(sym: str, limit: int = 300) -> pd.DataFrame:
+    return fetch_crypto_ohlcv(sym, "5m", min(int(limit), 300))
+
+
+@st.cache_data(ttl=10)
+def fetch_crypto_1m_cached(sym: str, limit: int = 120) -> pd.DataFrame:
     return fetch_crypto_ohlcv(sym, "1m", limit)
 
 
@@ -1291,12 +1343,12 @@ def fetch_crypto_15m_cached(sym: str, limit: int = 600) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=1800)
-def fetch_crypto_1d_cached(sym: str, limit: int = 260) -> pd.DataFrame:
+def fetch_crypto_1d_cached(sym: str, limit: int = 250) -> pd.DataFrame:
     return fetch_crypto_ohlcv(sym, "1d", limit)
 
 
 @st.cache_data(ttl=7200)
-def fetch_crypto_1wk_cached(sym: str, limit: int = 160) -> pd.DataFrame:
+def fetch_crypto_1wk_cached(sym: str, limit: int = 150) -> pd.DataFrame:
     return fetch_crypto_ohlcv(sym, "1wk", limit)
 
 
@@ -1344,86 +1396,7 @@ def fetch_exchange_spot_tickers() -> list:
     return out
 
 
-# =========================================================================
-# 6. BTCレジーム・サーキットブレーカー判定エンジン
-# =========================================================================
-def evaluate_btc_market_regime(btc_5m: pd.DataFrame) -> dict:
-    default_reg = {
-        "regime": "RISK-ON",
-        "badge": "🟢 RISK-ON（BTC安定）",
-        "color": "#10b981",
-        "ret_1h": 0.0,
-        "vwap_gap_pct": 0.0,
-        "alt_lot_mult": 1.0,
-        "alt_score_adj": 0.0,
-        "force_alt_grade_c": False,
-        "advice": "BTC基軸は安定推移。アルトコインへの循環物色・押し目買いが機能しやすい環境です。",
-    }
-    if btc_5m is None or btc_5m.empty or len(btc_5m) < 20:
-        return default_reg
-    try:
-        c = btc_5m["Close"].values.astype(float)
-        h = btc_5m["High"].values.astype(float)
-        l = btc_5m["Low"].values.astype(float)
-        v = np.maximum(btc_5m["Volume"].values.astype(float), 1.0)
-        cv = float(c[-1])
-        ret_1h = round((cv - float(c[-13])) / max(float(c[-13]), 1e-9) * 100.0, 2) if len(c) >= 13 else 0.0
-
-        today_u = now_utc().strftime("%Y-%m-%d")
-        mask = (btc_5m.index.strftime("%Y-%m-%d") == today_u)
-        if np.any(mask):
-            vwap = float(np.sum(((h[mask] + l[mask] + c[mask]) / 3.0) * v[mask]) / max(np.sum(v[mask]), 1.0))
-        else:
-            vwap = float(np.sum(((h[-24:] + l[-24:] + c[-24:]) / 3.0) * v[-24:]) / max(np.sum(v[-24:]), 1.0))
-        vwap_gap = round((cv - vwap) / max(vwap, 1e-9) * 100.0, 2)
-
-        s_c = pd.Series(c)
-        e9 = float(s_c.ewm(span=9, adjust=False).mean().iloc[-1])
-        e20 = float(s_c.ewm(span=20, adjust=False).mean().iloc[-1])
-
-        rets_5m = np.diff(c[-25:]) / np.maximum(c[-25:-1], 1e-9)
-        vol_1h = float(np.std(rets_5m)) * math.sqrt(12.0) * 100.0
-
-        if ret_1h <= -1.80 or vwap_gap <= -1.50:
-            return {
-                "regime": "CRASH_GUARD",
-                "badge": f"🔴 BTC CRASH GUARD (1h {ret_1h:+.2f}% / VWAP {vwap_gap:+.2f}%)",
-                "color": "#ef4444",
-                "ret_1h": ret_1h,
-                "vwap_gap_pct": vwap_gap,
-                "alt_lot_mult": 0.50,
-                "alt_score_adj": -10.0,
-                "force_alt_grade_c": True,
-                "advice": "BTC急落警報発令中！アルトコインは連れ安リスクが極めて高いため、全アルトを強制Grade-Cへ制限しロットを50%に圧縮します。",
-            }
-        if ret_1h <= -0.75 or vwap_gap < -0.35 or (e9 < e20 and vol_1h >= 0.85):
-            return {
-                "regime": "CAUTION",
-                "badge": f"🟡 BTC CAUTION (1h {ret_1h:+.2f}% / VWAP {vwap_gap:+.2f}%)",
-                "color": "#fde047",
-                "ret_1h": ret_1h,
-                "vwap_gap_pct": vwap_gap,
-                "alt_lot_mult": 0.70,
-                "alt_score_adj": -4.0,
-                "force_alt_grade_c": False,
-                "advice": "BTCが上値重いまたはボラ上昇中です。アルトはロット0.7倍・支持帯引きつけ重視で執行してください。",
-            }
-        return {
-            "regime": "RISK-ON",
-            "badge": f"🟢 BTC RISK-ON (1h {ret_1h:+.2f}% / VWAP {vwap_gap:+.2f}%)",
-            "color": "#10b981",
-            "ret_1h": ret_1h,
-            "vwap_gap_pct": vwap_gap,
-            "alt_lot_mult": 1.0,
-            "alt_score_adj": 0.0,
-            "force_alt_grade_c": False,
-            "advice": "BTC基軸はVWAP上で堅調推移。アルトコインの押し目買い・ブレイク追随が機能しやすい地合いです。",
-        }
-    except Exception:
-        return default_reg
-
-
-@st.cache_data(ttl=180)
+@st.cache_data(ttl=45)
 def fetch_crypto_news_feed(query_sym: str = "") -> list:
     urls = []
     if query_sym:
@@ -1436,8 +1409,8 @@ def fetch_crypto_news_feed(query_sym: str = "") -> list:
         urls.append((f"https://news.google.com/rss/search?q={urllib.parse.quote('ビットコイン OR 仮想通貨 OR 暗号資産 OR イーサリアム OR ソラナ when:1d')}&hl=ja&gl=JP&ceid=JP:ja", "JP"))
         urls.append((f"https://news.google.com/rss/search?q={urllib.parse.quote('Bitcoin OR Ethereum OR Solana OR Crypto ETF when:1d')}&hl=en-US&gl=US&ceid=US:en", "EN"))
 
-    pos_kw = ["上昇", "急騰", "最高値", "承認", "流入", "買い", "提携", "採用", "SURGE", "RALLY", "ATH", "INFLOW", "APPROVAL", "BULL"]
-    neg_kw = ["下落", "急落", "ハッキング", "流出", "規制", "訴訟", "暴落", "売り", "CRASH", "HACK", "OUTFLOW", "SEC", "LAWSUIT", "DROP"]
+    pos_kw = ["上昇", "急騰", "最高値", "承認", "流入", "買い", "提携", "採用", "上場", "SURGE", "RALLY", "ATH", "INFLOW", "APPROVAL", "BULL", "LISTING"]
+    neg_kw = ["下落", "急落", "ハッキング", "流出", "規制", "訴訟", "暴落", "売り", "清算", "CRASH", "HACK", "OUTFLOW", "SEC", "LAWSUIT", "DROP", "LIQUIDAT"]
     items, seen = [], set()
     now_u = now_utc()
 
@@ -1445,7 +1418,7 @@ def fetch_crypto_news_feed(query_sym: str = "") -> list:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=3.5) as resp:
-                for it in ET.fromstring(resp.read()).findall("./channel/item")[:12]:
+                for it in ET.fromstring(resp.read()).findall("./channel/item")[:14]:
                     title = re.sub(r"\s*-\s*[^-]+$", "", (it.findtext("title") or "").strip())
                     if not title:
                         continue
@@ -1479,8 +1452,8 @@ def fetch_crypto_news_feed(query_sym: str = "") -> list:
                         "sent": sent,
                         "age_h": round(age_h, 2),
                         "age_label": age_lbl,
-                        "is_breaking": bool(age_h <= 1.0),
-                        "impact_score": int(np.clip(64 + (ph + nh) * 5 + (18 if age_h <= 1.0 else (8 if age_h <= 4.0 else 0)), 45, 99)),
+                        "is_breaking": bool(age_h <= 0.5),
+                        "impact_score": int(np.clip(64 + (ph + nh) * 5 + (22 if age_h <= 0.5 else (12 if age_h <= 2.0 else 0)), 45, 99)),
                     })
         except Exception:
             continue
@@ -1489,7 +1462,7 @@ def fetch_crypto_news_feed(query_sym: str = "") -> list:
 
 
 # =========================================================================
-# 7. LAB × DEEP DIVE 銘柄単位の共有データ契約（上書き競合ゼロ設計）
+# 6. LAB × DEEP DIVE 銘柄単位の共有データ契約（上書き競合ゼロ設計）
 # =========================================================================
 def _intel_key(sym: str) -> str:
     return f"crypto_intel:{normalize_symbol(sym)}"
