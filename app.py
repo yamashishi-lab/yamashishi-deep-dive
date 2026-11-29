@@ -10,14 +10,15 @@ from core_crypto import (
     GEMINI_MODELS, GEMINI_MODEL_DISPLAY_NAMES,
     CRYPTO_GENRES, CRYPTO_CORE_TICKERS, CRYPTO_METADATA_CACHE,
     get_style_spec, normalize_symbol, resolve_crypto_metadata,
-    fmt_usdt, fmt_jpy, fmt_dual_px, fmt_qty, get_crypto_session_regime,
-    fetch_usdjpy_rate, fetch_fear_and_greed,
+    round_crypto_px, fmt_usdt, fmt_jpy, fmt_dual_px, fmt_qty, get_crypto_session_regime,
+    fetch_usdjpy_rate, fetch_fear_and_greed, fetch_crypto_derivatives_metrics,
     fetch_crypto_5m_cached, fetch_crypto_1d_cached, fetch_crypto_1wk_cached,
     fetch_exchange_spot_tickers, fetch_crypto_news_feed,
     load_symbol_intel, sync_lab_to_shared,
     db_get, db_set, record_system_error, get_system_error_logs, clear_system_error_logs,
-    load_gemini_cfg, save_llm_encrypted, call_real_llm_api,
-    gen_code, gen_tok, clean_k, sanitize_api_key
+    load_gemini_cfg, save_llm_encrypted, call_real_llm_api, test_single_llm_api,
+    gen_code, gen_tok, clean_k, sanitize_api_key, hash_pin, verify_pin,
+    get_raw_header_fp, get_client_fp
 )
 import deep_dive_crypto
 
@@ -29,74 +30,107 @@ st.set_page_config(
 )
 
 # =========================================================================
-# 1. CSS（株式版YAMASHISHI LABと統一のスマホ最適化プロターミナルUI）
+# 1. CSS（株式版YAMASHISHI LABと完全統一：スリム固定ボタン・横4列ドック・高密度デザイン）
 # =========================================================================
 def inject_crypto_lab_css():
     css = """@import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@600;800&family=Plus+Jakarta+Sans:wght@400;600;800&family=JetBrains+Mono:wght@500;700;800&display=swap');
 html,body,[class*="css"]{font-family:'Plus Jakarta Sans',sans-serif;font-size:14px;background-color:#070b14;color:#e2e8f0;}
-[data-stale="true"], .stApp, [data-testid="stAppViewContainer"], section.main, [data-testid="stVerticalBlock"] { opacity: 1 !important; transition: none !important; }
+[data-stale="true"], .stApp, [data-testid="stAppViewContainer"], section.main, [data-testid="stVerticalBlock"] { opacity: 1 !important; transition: none !important; filter: none !important; }
 [data-testid="stStatusWidget"]{opacity:0!important;pointer-events:none!important;}
 .block-container{padding-top:2.85rem!important;}
+div[data-baseweb="popover"],div[data-baseweb="menu"],div[role="listbox"],ul[role="listbox"]{z-index:2147483647!important;pointer-events:auto!important;}
 header[data-testid="stHeader"]{background:transparent!important;pointer-events:none!important;height:3.2rem!important;z-index:999980!important;}
 header[data-testid="stHeader"] [data-testid="stToolbar"],header[data-testid="stHeader"] [data-testid="stActionButtons"]{display:none!important;}
-section[data-testid="stSidebar"]{position:fixed!important;top:0!important;left:0!important;height:100vh!important;z-index:999995!important;width:330px!important;max-width:88vw!important;background:rgba(7,11,20,0.98)!important;backdrop-filter:blur(22px)!important;border-right:1px solid rgba(56,189,248,0.35)!important;transition:transform 0.24s ease!important;}
+section[data-testid="stSidebar"]{position:fixed!important;top:0!important;left:0!important;height:100vh!important;z-index:999995!important;width:330px!important;max-width:88vw!important;min-width:320px!important;background:rgba(7,11,20,0.98)!important;backdrop-filter:blur(22px)!important;border-right:1px solid rgba(56,189,248,0.35)!important;visibility:visible!important;transition:transform 0.24s cubic-bezier(0.4,0,0.2,1)!important;}
 section[data-testid="stSidebar"]:not([aria-expanded="true"]){transform:translateX(-120%)!important;pointer-events:none!important;}
 section[data-testid="stSidebar"][aria-expanded="true"]{transform:translateX(0)!important;pointer-events:auto!important;}
-[data-testid="collapsedControl"],[data-testid="stSidebarCollapsedControl"],[data-testid="stSidebarCollapseButton"]{display:none!important;}
-.fixed-top-nav-bar{position:fixed!important;top:8px!important;left:50%!important;transform:translateX(-50%)!important;z-index:999980!important;width:min(168px,calc(100vw - 8.5rem))!important;}
-div[data-testid="stElementContainer"]:has(div.top-nav-marker){display:none!important;height:0!important;margin:0!important;padding:0!important;}
-.fixed-top-nav-bar button{width:100%!important;height:28px!important;min-height:28px!important;padding:0 12px!important;background:rgba(11,15,25,0.92)!important;color:#7dd3fc!important;border:1.5px solid rgba(56,189,248,0.55)!important;border-radius:8px!important;font-family:'JetBrains Mono',monospace!important;font-size:11px!important;font-weight:800!important;}
-div[data-testid="stElementContainer"]:has(div.top-breaking-news-marker){display:none!important;height:0!important;}
-div[data-testid="stElementContainer"]:has(div.top-breaking-news-marker) + div[data-testid="stElementContainer"] button{
+section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"]{pointer-events:auto!important;}
+[data-testid="collapsedControl"],[data-testid="stSidebarCollapsedControl"],[data-testid="stSidebarCollapseButton"],header button[kind="headerNoPadding"],section[data-testid="stSidebar"] button[aria-label*="Close"],section[data-testid="stSidebar"] button[aria-label*="閉じる"],section[data-testid="stSidebar"] [data-testid="stSidebarCollapseButton"]{display:none!important;opacity:0!important;position:absolute!important;width:0!important;height:0!important;overflow:hidden!important;pointer-events:none!important;z-index:-1!important;}
+section[data-testid="stSidebar"]+div,section.main,.stApp>header+div>div{margin-left:0!important;width:100%!important;max-width:100%!important;}
+.sidebar-section-card{background:rgba(15,23,42,0.72);border:1px solid rgba(56,189,248,0.22);border-radius:10px;padding:10px 12px;margin-bottom:12px;}
+.sidebar-header-badge{font-family:'JetBrains Mono',monospace;font-size:10px;font-weight:800;color:#38bdf8;letter-spacing:1px;margin-bottom:6px;display:flex;align-items:center;gap:5px;}
+.stButton > button, .stFormSubmitButton > button{min-height:30px!important;padding:3px 10px!important;font-size:11.5px!important;font-weight:700!important;border-radius:7px!important;transition:transform 0.12s ease, border-color 0.12s ease, background-color 0.12s ease!important;-webkit-tap-highlight-color:transparent!important;}
+.stButton > button:active, .stFormSubmitButton > button:active{transform:scale(0.97)!important;}
+.fixed-top-nav-bar{position:fixed!important;top:8px!important;left:50%!important;transform:translateX(-50%)!important;z-index:999980!important;width:min(168px,calc(100vw - 8.5rem))!important;background:transparent!important;border:none!important;margin:0!important;padding:0!important;pointer-events:auto!important;}
+div[data-testid="stElementContainer"]:has(div.top-nav-marker),div.element-container:has(div.top-nav-marker){display:none!important;height:0!important;margin:0!important;padding:0!important;border:none!important;}
+.fixed-top-nav-bar div[data-testid="stHorizontalBlock"]{background:transparent!important;border:none!important;width:100%!important;display:flex!important;justify-content:center!important;}
+.fixed-top-nav-bar button{width:100%!important;height:28px!important;min-height:28px!important;max-height:28px!important;padding:0 12px!important;background:rgba(11,15,25,0.92)!important;color:#7dd3fc!important;border:1.5px solid rgba(56,189,248,0.55)!important;border-radius:8px!important;box-shadow:0 4px 14px rgba(0,0,0,0.65),0 0 10px rgba(56,189,248,0.2)!important;font-family:'JetBrains Mono',monospace!important;font-size:11px!important;font-weight:800!important;letter-spacing:0.6px!important;cursor:pointer!important;}
+.fixed-top-nav-bar button:hover{background:rgba(15,23,42,0.98)!important;border-color:#38bdf8!important;color:#ffffff!important;}
+div[data-testid="stElementContainer"]:has(div.top-breaking-news-marker),div.element-container:has(div.top-breaking-news-marker){display:none!important;height:0!important;margin:0!important;padding:0!important;}
+div[data-testid="stElementContainer"]:has(div.top-breaking-news-marker) + div[data-testid="stElementContainer"] button,
+div.element-container:has(div.top-breaking-news-marker) + div.element-container button{
     width:100%!important;background:linear-gradient(90deg,rgba(127,29,29,0.95) 0%,rgba(185,28,28,0.95) 55%,rgba(127,29,29,0.95) 100%)!important;
-    color:#ffffff!important;font-weight:800!important;font-size:11px!important;border:1px solid rgba(252,165,165,0.75)!important;border-left:4px solid #fde047!important;border-radius:7px!important;height:30px!important;justify-content:flex-start!important;overflow:hidden!important;white-space:nowrap!important;text-overflow:ellipsis!important;
+    color:#ffffff!important;font-weight:800!important;font-size:11px!important;border:1px solid rgba(252,165,165,0.75)!important;border-left:4px solid #fde047!important;border-radius:7px!important;padding:4px 10px!important;min-height:30px!important;height:30px!important;margin-top:2px!important;margin-bottom:6px!important;justify-content:flex-start!important;overflow:hidden!important;white-space:nowrap!important;text-overflow:ellipsis!important;
 }
-div[data-testid="stElementContainer"]:has(div.card-action-dock-marker){display:none!important;height:0!important;}
-div[data-testid="stElementContainer"]:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"]{
+div[data-testid="stElementContainer"]:has(div.card-action-dock-marker),div.element-container:has(div.card-action-dock-marker){display:none!important;height:0!important;margin:0!important;padding:0!important;}
+div[data-testid="stElementContainer"]:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"],
+div.element-container:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"]{
     display:grid!important;grid-template-columns:repeat(4,1fr)!important;gap:4px!important;margin-top:2px!important;margin-bottom:8px!important;background:rgba(7,11,20,0.85)!important;border:1px solid rgba(56,189,248,0.22)!important;border-radius:8px!important;padding:4px!important;
 }
-div[data-testid="stElementContainer"]:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"] button{
-    height:26px!important;min-height:26px!important;padding:0 4px!important;font-size:10.2px!important;font-weight:800!important;border-radius:6px!important;background:linear-gradient(180deg,rgba(15,23,42,0.95) 0%,rgba(2,6,23,0.98) 100%)!important;color:#e2e8f0!important;border:1px solid rgba(56,189,248,0.32)!important;
+div[data-testid="stElementContainer"]:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"],
+div[data-testid="stElementContainer"]:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"] > div[data-testid="column"],
+div.element-container:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"],
+div.element-container:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"] > div[data-testid="column"]{
+    width:100%!important;min-width:0!important;flex:unset!important;
 }
-div[data-testid="stElementContainer"]:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"] button[kind="primary"]{
+div[data-testid="stElementContainer"]:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"] [data-testid="stVerticalBlock"]{gap:0!important;}
+div[data-testid="stElementContainer"]:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"] button,
+div.element-container:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"] button{
+    height:26px!important;min-height:26px!important;max-height:26px!important;padding:0 4px!important;font-family:'Plus Jakarta Sans','JetBrains Mono',sans-serif!important;font-size:10.2px!important;font-weight:800!important;border-radius:6px!important;background:linear-gradient(180deg,rgba(15,23,42,0.95) 0%,rgba(2,6,23,0.98) 100%)!important;color:#e2e8f0!important;border:1px solid rgba(56,189,248,0.32)!important;white-space:nowrap!important;overflow:hidden!important;text-overflow:ellipsis!important;
+}
+div[data-testid="stElementContainer"]:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"] button[kind="primary"],
+div.element-container:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"] button[kind="primary"]{
     background:linear-gradient(135deg,rgba(14,116,144,0.48) 0%,rgba(30,58,138,0.58) 100%)!important;border:1px solid rgba(56,189,248,0.75)!important;color:#7dd3fc!important;
 }
-div[data-testid="stPills"] > div, div[data-testid="stRadio"] [role="radiogroup"]{display:flex!important;flex-wrap:nowrap!important;overflow-x:auto!important;scrollbar-width:none!important;gap:5px!important;}
-div[data-testid="stPills"] > div::-webkit-scrollbar, div[data-testid="stRadio"] [role="radiogroup"]::-webkit-scrollbar{display:none!important;}
+div[data-testid="stPills"] > div, div[data-testid="stPills"] [role="radiogroup"], div[data-testid="stRadio"] [role="radiogroup"]{display:flex!important;flex-wrap:nowrap!important;overflow-x:auto!important;scrollbar-width:none!important;gap:5px!important;padding-bottom:3px!important;}
+div[data-testid="stPills"] > div::-webkit-scrollbar, div[data-testid="stPills"] [role="radiogroup"]::-webkit-scrollbar, div[data-testid="stRadio"] [role="radiogroup"]::-webkit-scrollbar{display:none!important;}
 div[data-testid="stPills"] button, div[data-testid="stRadio"] label{flex-shrink:0!important;white-space:nowrap!important;font-size:11px!important;padding:4px 9px!important;min-height:28px!important;}
-.brand-luxury{font-family:'Cinzel',serif!important;font-size:clamp(16px,4.2vw,22px)!important;font-weight:800!important;letter-spacing:2px!important;background:linear-gradient(90deg,#f8fafc 0%,#38bdf8 50%,#a855f7 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;}
-.glass-header{background:radial-gradient(circle at top right,rgba(168,85,247,0.14),transparent 60%),linear-gradient(145deg,#0f172a 0%,#070b14 100%);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:10px 13px;margin-bottom:6px;}
-.lab-thin-ribbon{display:flex!important;flex-wrap:nowrap!important;align-items:center!important;overflow-x:auto!important;scrollbar-width:none!important;gap:6px!important;padding:3px 2px!important;margin-bottom:6px!important;white-space:nowrap!important;}
+.brand-luxury{font-family:'Cinzel',serif!important;font-size:clamp(15.5px,4.2vw,22px)!important;font-weight:800!important;letter-spacing:clamp(1px,0.5vw,2.5px)!important;background:linear-gradient(90deg,#f8fafc 0%,#38bdf8 50%,#a855f7 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;line-height:1.25;white-space:nowrap!important;display:block;width:100%;}
+.glass-header{background:radial-gradient(circle at top right,rgba(168,85,247,0.14),transparent 60%),linear-gradient(145deg,#0f172a 0%,#070b14 100%);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:10px 13px;margin-bottom:6px;box-shadow:0 8px 24px rgba(0,0,0,0.5);}
+.lab-thin-ribbon{display:flex!important;flex-wrap:nowrap!important;align-items:center!important;overflow-x:auto!important;-webkit-overflow-scrolling:touch!important;scrollbar-width:none!important;gap:6px!important;padding:3px 2px!important;margin-bottom:6px!important;white-space:nowrap!important;}
 .lab-thin-ribbon::-webkit-scrollbar{display:none!important;}
-.lab-ribbon-chip{display:inline-flex;align-items:center;gap:4px;background:rgba(15,23,42,0.88);border:1px solid rgba(148,163,184,0.2);border-radius:6px;padding:3px 8px;font-family:'JetBrains Mono',monospace;font-size:10.5px;flex-shrink:0;}
-.rank-card{background:linear-gradient(180deg,#0f172a 0%,#070b14 100%)!important;color:#f8fafc!important;border-radius:12px;padding:10px 12px;margin-top:6px;margin-bottom:3px;border:1px solid rgba(148,163,184,0.22);border-left:4px solid #10b981;font-variant-numeric:tabular-nums;}
-.rank-card.card-dd-fused{border-left-color:#f97316;}
+.lab-ribbon-chip{display:inline-flex;align-items:center;gap:4px;background:rgba(15,23,42,0.88);border:1px solid rgba(148,163,184,0.2);border-radius:6px;padding:3px 8px;font-family:'JetBrains Mono',monospace;font-variant-numeric:tabular-nums;font-size:10.5px;flex-shrink:0;}
+.rank-card{background:linear-gradient(180deg,#0f172a 0%,#070b14 100%)!important;color:#f8fafc!important;border-radius:12px;padding:10px 12px;margin-top:6px;margin-bottom:3px;box-shadow:0 8px 22px rgba(0,0,0,0.55);border:1px solid rgba(148,163,184,0.22);border-left:4px solid #10b981;font-variant-numeric:tabular-nums;}
+.rank-card.card-dd-fused{border-left-color:#f97316;box-shadow:0 8px 24px rgba(0,0,0,0.58),inset 0 1px 0 rgba(249,115,22,0.22);}
 .card-top-meta{display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap;margin-bottom:4px;}
 .card-hero-row{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;}
-.card-kpi-right{text-align:right;flex-shrink:0;font-family:'JetBrains Mono',monospace;background:rgba(2,6,23,0.72);border:1px solid rgba(148,163,184,0.2);border-radius:8px;padding:4px 7px;}
-.expect-badge{font-family:'JetBrains Mono',monospace;font-size:17px;font-weight:900;color:#fde047!important;line-height:1.1;}
-.card-expect-bar-bg{width:100%;height:4px;background:rgba(15,23,42,0.95);border-radius:3px;overflow:hidden;margin-top:5px;}
+.card-kpi-right{text-align:right;flex-shrink:0;font-family:'JetBrains Mono',monospace;font-variant-numeric:tabular-nums;background:rgba(2,6,23,0.72);border:1px solid rgba(148,163,184,0.2);border-radius:8px;padding:4px 7px;}
+.prob-badge{font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:800;color:#38bdf8!important;}
+.expect-badge{font-family:'JetBrains Mono',monospace;font-size:clamp(15.5px,4vw,18px);font-weight:900;color:#fde047!important;line-height:1.1;}
+.card-expect-bar-bg{width:100%;height:4px;background:rgba(15,23,42,0.95);border-radius:3px;overflow:hidden;margin-top:5px;border:1px solid rgba(148,163,184,0.16);}
 .card-expect-bar-fill{height:100%;border-radius:3px;}
 .card-mtf-strip{display:flex;align-items:center;justify-content:space-between;gap:4px;background:rgba(15,23,42,0.76);border:1px solid rgba(56,189,248,0.18);border-radius:6px;padding:3px 7px;margin-top:5px;font-family:'JetBrains Mono',monospace;font-size:9.8px;color:#cbd5e1;overflow-x:auto;scrollbar-width:none;white-space:nowrap;}
-.card-action-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;background:rgba(2,6,23,0.85);border:1px solid rgba(148,163,184,0.18);border-radius:8px;padding:5px;margin-top:5px;text-align:center;font-family:'JetBrains Mono',monospace;}
+.card-action-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;background:rgba(2,6,23,0.85);border:1px solid rgba(148,163,184,0.18);border-radius:8px;padding:5px;margin-top:5px;text-align:center;font-family:'JetBrains Mono',monospace;font-variant-numeric:tabular-nums;}
 @media (max-width:640px){.card-action-grid{grid-template-columns:repeat(2,1fr);}}
 .card-action-cell{padding:2px 4px;background:rgba(15,23,42,0.52);border-radius:5px;}
-.card-action-lbl{font-size:9px;color:#94a3b8;font-weight:700;}
+.card-action-lbl{font-size:9px;color:#94a3b8;font-family:'Plus Jakarta Sans',sans-serif;font-weight:700;}
 .card-action-val{font-size:11px;font-weight:800;margin-top:1px;}
-.card-perf-strip{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:4px;background:rgba(15,23,42,0.82);border:1px solid rgba(56,189,248,0.22);border-radius:6px;padding:4px 8px;margin-top:5px;font-family:'JetBrains Mono',monospace;font-size:10.2px;color:#cbd5e1;}
-.pill-badge{font-size:9.5px;padding:1.5px 5px;border-radius:5px;border:1px solid rgba(148,163,184,0.28);margin-right:3px;display:inline-block;white-space:nowrap!important;font-family:'JetBrains Mono',monospace;}
-.quant-detail-drawer{margin-top:5px;background:rgba(2,6,23,0.72);border:1px solid rgba(148,163,184,0.18);border-radius:7px;padding:5px 9px;font-size:11px;cursor:pointer;}
-.quant-detail-drawer summary{font-weight:800;color:#7dd3fc;}
-.order-ticket-box{background:linear-gradient(135deg,#0f172a 0%,#082f49 100%);border:1.5px solid #38bdf8;border-radius:10px;padding:10px 12px;margin-bottom:10px;}
+.card-rr-track-wrap{margin-top:5px;background:rgba(2,6,23,0.75);border:1px solid rgba(148,163,184,0.16);border-radius:6px;padding:3px 7px;font-family:'JetBrains Mono',monospace;font-size:9px;}
+.card-rr-bar{position:relative;width:100%;height:5px;background:linear-gradient(90deg,rgba(239,68,68,0.45) 0%,rgba(56,189,248,0.45) 45%,rgba(250,204,21,0.5) 72%,rgba(16,185,129,0.55) 100%);border-radius:3px;margin:2px 0;}
+.card-rr-pin{position:absolute;top:-2.5px;width:3px;height:10px;border-radius:2px;transform:translateX(-50%);}
+.card-perf-strip{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:4px;background:rgba(15,23,42,0.82);border:1px solid rgba(56,189,248,0.22);border-radius:6px;padding:4px 8px;margin-top:5px;font-family:'JetBrains Mono',monospace;font-variant-numeric:tabular-nums;font-size:10.2px;color:#cbd5e1;}
+.order-ticket-box{background:linear-gradient(135deg,#0f172a 0%,#082f49 100%);border:1.5px solid #38bdf8;border-radius:10px;padding:10px 12px;margin-bottom:10px;box-shadow:0 4px 16px rgba(56,189,248,0.18);font-variant-numeric:tabular-nums;}
 .order-ticket-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px;margin-top:6px;}
 .order-ticket-cell{background:rgba(2,6,23,0.82);border:1px solid rgba(148,163,184,0.22);border-radius:6px;padding:6px 8px;font-family:'JetBrains Mono',monospace;}
+.admin-table-container{width:100%;overflow-x:auto;background:#0b0f19;border:1px solid rgba(56,189,248,0.25);border-radius:10px;margin-top:6px;}
+.admin-table{width:100%;border-collapse:collapse;font-size:11px;text-align:left;color:#e2e8f0;}
+.admin-table th{background:#1e293b;color:#38bdf8;padding:7px 9px;border-bottom:1px solid rgba(56,189,248,0.3);font-weight:700;white-space:nowrap;}
+.admin-table td{padding:7px 9px;border-bottom:1px solid rgba(148,163,184,0.1);white-space:nowrap;}
 .ai-council-box{background:#080c16;border:1px solid rgba(56,189,248,0.35);border-radius:10px;padding:12px;margin-top:10px;}
-.council-scroll-window{max-height:380px;overflow-y:auto;padding-right:6px;display:flex;flex-direction:column;gap:6px;}
-.chat-bubble-ai,.chat-bubble-agree,.chat-bubble-doubt{padding:9px 12px;border-radius:8px;font-size:12px;line-height:1.5;}
+.ai-engine-status-pill{background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.4);color:#6ee7b7;font-size:10.5px;font-weight:700;padding:4px 10px;border-radius:6px;margin-bottom:8px;display:block;}
+.council-scroll-window{max-height:420px;overflow-y:auto;padding-right:6px;display:flex;flex-direction:column;gap:6px;}
+.chat-bubble-ai,.chat-bubble-user,.chat-bubble-agree,.chat-bubble-doubt,.chat-bubble-rage{padding:9px 12px;border-radius:8px;margin-bottom:4px;font-size:12px;line-height:1.5;word-break:break-word;}
 .chat-bubble-ai{background:rgba(15,23,42,0.9);border-left:3px solid #38bdf8;}
 .chat-bubble-agree{background:rgba(6,78,59,0.68);border-left:3px solid #10b981;}
 .chat-bubble-doubt{background:rgba(120,53,15,0.68);border-left:3px solid #f59e0b;}
+.chat-bubble-rage{background:rgba(127,29,29,0.68);border-left:3px solid #ef4444;}
+.chat-bubble-user{background:rgba(56,189,248,0.24);border-left:4px solid #38bdf8;padding:10px 14px;border-radius:8px;}
+.round-divider{font-size:11px;font-weight:800;color:#94a3b8;text-align:center;margin:6px 0;letter-spacing:1px;}
 .beginner-action-box{background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.4);border-radius:10px;padding:12px 14px;font-size:12px;line-height:1.7;color:#d1fae5;}
+.pill-badge{font-size:9.5px;padding:1.5px 5px;border-radius:5px;border:1px solid rgba(148,163,184,0.28);margin-right:3px;display:inline-block;white-space:nowrap!important;font-family:'JetBrains Mono',monospace;}
+.consensus-banner{background:#0f172a;border:1px solid rgba(250,204,21,0.4);border-radius:10px;padding:12px;margin-top:10px;}
+.svg-chart-wrap{background:#020617;border:1px solid rgba(56,189,248,0.32);border-radius:10px;padding:8px 10px;margin-top:8px;margin-bottom:8px;overflow-x:auto;}
+.manual-card{background:#0f172a;border:1px solid rgba(56,189,248,0.28);border-left:4px solid #38bdf8;border-radius:10px;padding:12px 14px;margin-bottom:10px;}
 .disclaimer-banner{background:rgba(15,23,42,0.65);border:1px solid rgba(148,163,184,0.15);border-radius:8px;padding:10px 14px;margin-top:25px;font-size:11px;line-height:1.6;color:#94a3b8;}
 """
     st.markdown(f'<div id="page_top_anchor"></div><style>{css}</style>', unsafe_allow_html=True)
@@ -104,7 +138,7 @@ div[data-testid="stPills"] button, div[data-testid="stRadio"] label{flex-shrink:
 inject_crypto_lab_css()
 
 # =========================================================================
-# 2. 認証 ＆ 会員ストレージ
+# 2. 認証 ＆ 端末ワンタップ登録・会員ストレージ
 # =========================================================================
 def load_mem() -> dict:
     db = db_get("crypto_mem", {})
@@ -113,9 +147,33 @@ def load_mem() -> dict:
     adm = ADMIN_EMAIL.strip().lower()
     if adm and adm not in db:
         ns = now_jst().strftime("%Y-%m-%d %H:%M")
-        db[adm] = {"name": "管理者", "email": adm, "status": "approved", "passcode": gen_code(adm), "applied_at": ns}
+        db[adm] = {
+            "name": "管理者", "email": adm, "status": "approved",
+            "passcode": gen_code(adm), "pin_hash": hash_pin("0000", adm),
+            "applied_at": ns, "approved_at": ns, "bio_enabled": False,
+            "deep_dive_status": "approved", "deep_dive_allowed": True
+        }
         db_set("crypto_mem", db)
     return db
+
+def load_sec() -> dict:
+    return db_get("crypto_sec", {"device_bio_map": {}})
+
+def register_device_token(user_email: str, tok: str = ""):
+    em_c = user_email.strip().lower()
+    if not em_c:
+        return
+    db, sec = load_mem(), load_sec()
+    rhfp, cfp = get_raw_header_fp(), get_client_fp()
+    t_val = tok or gen_tok(em_c, "crypto_session")
+    if em_c in db:
+        db[em_c]["bio_enabled"] = True
+        db_set("crypto_mem", db)
+    bmap = sec.setdefault("device_bio_map", {})
+    entry = {"email": em_c, "token": t_val, "fp": cfp, "raw_hfp": rhfp, "updated_ts": int(time.time())}
+    bmap[rhfp] = entry
+    bmap[cfp] = entry
+    db_set("crypto_sec", sec)
 
 def check_auth():
     qu = st.query_params.get("u", "").strip().lower()
@@ -136,6 +194,7 @@ def check_auth():
             st.query_params["u"], st.query_params["t"] = cu, kt
         return True
 
+    st.markdown('<style>section[data-testid="stSidebar"]{display:none!important;}#yamashishi-floating-sidebar-btn{display:none!important;}</style>', unsafe_allow_html=True)
     st.markdown(
         '<div class="glass-header" style="text-align:center;padding:18px 12px;">'
         '<div class="brand-luxury">YAMASHISHI CRYPTO LAB</div>'
@@ -143,7 +202,23 @@ def check_auth():
         '</div>',
         unsafe_allow_html=True
     )
-    tab_login, tab_apply = st.tabs(["🔑 コードログイン", "📩 新規会員登録申請"])
+
+    sec = load_sec()
+    cfp, rhfp = get_client_fp(), get_raw_header_fp()
+    mp = sec.get("device_bio_map", {}).get(cfp) or sec.get("device_bio_map", {}).get(rhfp)
+    if st.button("🔑 登録済み端末：環境ハッシュ / ワンタップで即ログイン", use_container_width=True, type="primary"):
+        if mp and mp.get("email"):
+            tem = mp["email"].strip().lower()
+            urec = db.get(tem, {})
+            if (urec and urec.get("status") == "approved") or (adm_c and tem == adm_c):
+                kt = gen_tok(tem, "crypto_session")
+                register_device_token(tem, kt)
+                st.session_state["authenticated_user"] = tem
+                st.query_params["u"], st.query_params["t"] = tem, kt
+                st.rerun()
+        st.warning("⚠️ この端末は未登録です。初回は下のフォームから専用コードでログインしてください。")
+
+    tab_login, tab_apply, tab_vault = st.tabs(["🔑 コードログイン", "📩 新規会員登録申請", "🔐 承認確認・コード照会"])
     with tab_login:
         with st.form("crypto_login"):
             ie = st.text_input("📧 登録メールアドレス", placeholder="your@email.com")
@@ -155,18 +230,20 @@ def check_auth():
                 is_mem = bool(rec and rec.get("status") == "approved" and hmac.compare_digest(ic.strip().upper(), gen_code(cm)))
                 if is_adm or is_mem:
                     kt = gen_tok(cm, "crypto_session")
+                    register_device_token(cm, kt)
                     st.session_state["authenticated_user"] = cm
                     st.query_params["u"], st.query_params["t"] = cm, kt
                     st.rerun()
                 else:
-                    st.warning("⚠️ 未承認またはアクセスコードが異なります。")
+                    st.warning("⚠️ 未承認または専用アクセスコードが異なります。")
     with tab_apply:
         with st.form("crypto_apply"):
             an = st.text_input("👤 お名前")
             am = st.text_input("📧 メールアドレス")
+            apin = st.text_input("🔢 秘密の4桁暗証番号 (PIN・数字4桁)", type="password", max_chars=4)
             if st.form_submit_button("📨 会員登録を申請する", use_container_width=True):
-                if "@" not in am:
-                    st.warning("⚠️ 正しいメールアドレスを入力してください。")
+                if "@" not in am or len(apin.strip()) < 4 or not apin.strip().isdigit():
+                    st.warning("⚠️ 正しいメールアドレスと数字4桁のPINを入力してください。")
                 else:
                     cm = am.strip().lower()
                     db[cm] = {
@@ -174,10 +251,27 @@ def check_auth():
                         "email": cm,
                         "status": "pending",
                         "passcode": gen_code(cm),
-                        "applied_at": now_jst().strftime("%Y-%m-%d %H:%M")
+                        "pin_hash": hash_pin(apin, cm),
+                        "applied_at": now_jst().strftime("%Y-%m-%d %H:%M"),
+                        "deep_dive_status": "none",
+                        "deep_dive_allowed": False
                     }
                     db_set("crypto_mem", db)
                     st.success("✅ 申請を受け付けました。管理者の承認をお待ちください。")
+    with tab_vault:
+        with st.form("crypto_vault"):
+            ve = st.text_input("📧 申請メールアドレス").strip().lower()
+            vpin = st.text_input("🔢 4桁暗証番号 (PIN)", type="password", max_chars=4).strip()
+            if st.form_submit_button("🔍 本人確認して専用コードを照会", use_container_width=True):
+                u_inf = db.get(ve)
+                if not u_inf:
+                    st.error("❌ 申請データが見つかりません。")
+                elif u_inf.get("pin_hash") and not verify_pin(u_inf.get("pin_hash", ""), vpin, ve):
+                    st.error("🚫 暗証番号(PIN)が一致しません。")
+                elif u_inf.get("status") == "approved":
+                    st.success(f"🎉 承認済みです！専用アクセスコード: **`{u_inf.get('passcode', gen_code(ve))}`**")
+                else:
+                    st.info("⏳ 現在、管理者の承認審査待ちです。")
     st.stop()
 
 check_auth()
@@ -185,6 +279,20 @@ cu_active = st.session_state.get("authenticated_user", "")
 
 def _user_key(prefix: str, em: str) -> str:
     return f"{prefix}_{hashlib.md5(em.strip().lower().encode()).hexdigest()[:16]}"
+
+def load_user_prefs(em: str) -> dict:
+    p = db_get(_user_key("crypto_prefs", em), {
+        "investment_style": "⚡ デイトレード (UTC日足切替・セッション完結)",
+        "active_boosts": ["core_vol", "core_inst", "core_mom"],
+        "total_capital_jpy": 1000000,
+        "risk_tolerance_pct": 2.0,
+        "survival_cut_pct": 80
+    }) if em else {}
+    return p if isinstance(p, dict) else {}
+
+def save_user_prefs(em: str, p: dict):
+    if em:
+        db_set(_user_key("crypto_prefs", em), p)
 
 def load_watchlist(em: str) -> dict:
     wl = db_get(_user_key("crypto_wl", em), {}) if em else {}
@@ -208,14 +316,13 @@ def save_trade_journal(em: str, entries: list):
 DEFAULT_AGENTS = {
     "IGNIS": {"name": "IGNIS", "icon": "🔥", "role_title": "短期モメンタム・セッション初動執行"},
     "TECHNOS": {"name": "TECHNOS", "icon": "📐", "role_title": "3階層MTF・価格帯出来高(LVN/HVN)解析"},
-    "SENTINEL": {"name": "SENTINEL", "icon": "👁️", "role_title": "しこり壁・VWAP+2σ過熱・BTC連れ安監査"},
+    "SENTINEL": {"name": "SENTINEL", "icon": "👁️", "role_title": "しこり壁・VWAP+2σ過熱・FR過熱監査"},
     "AEGIS": {"name": "AEGIS", "icon": "🛡️", "role_title": "リークフリー検証・SQN・円予算数量管理"},
-    "NEXUS": {"name": "NEXUS", "icon": "👑", "role_title": "最終現物買い(LONG)執行裁定統括"},
+    "NEXUS": {"name": "NEXUS", "icon": "👑", "role_title": "最終現物買い(SPOT LONG)執行裁定統括"},
 }
 
-def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str, style: str, usdjpy: float, qty: float) -> dict:
-    """直近14日間のリークフリー検証（5分足ベース・現物LONG・往復手数料0.15%反映）"""
-    empty_res = {"win_count": 0, "lose_count": 0, "total_days": 0, "notrade_count": 0, "actual_win_rate": 0.0, "profit_factor": 0.0, "sqn": 0.0, "total_profit_jpy": 0.0, "history_rows": []}
+def _run_crypto_walk_forward(df_5m: pd.DataFrame, sym: str, style: str, usdjpy: float, qty: float) -> dict:
+    empty_res = {"win_count": 0, "lose_count": 0, "scratch_count": 0, "total_days": 0, "notrade_count": 0, "actual_win_rate": 0.0, "profit_factor": 0.0, "sqn": 0.0, "avg_r": 0.0, "max_dd_pct": 0.0, "total_profit_jpy": 0.0, "history_rows": []}
     if df_5m is None or df_5m.empty or len(df_5m) < 120:
         return empty_res
 
@@ -224,7 +331,7 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
     tmp["_d"] = tmp.index.strftime("%Y-%m-%d")
     today_u = now_utc().strftime("%Y-%m-%d")
     udates = [d for d in sorted(tmp["_d"].unique().tolist()) if d < today_u][-14:]
-    if len(udates) < 3:
+    if len(udates) < 2:
         return empty_res
 
     COST_RATE = 0.0015
@@ -240,9 +347,7 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
         vo = np.maximum(sub["Volume"].values.astype(float), 1.0)
         hms = sub.index.strftime("%H:%M").tolist()
 
-        # 最初の1時間（12本）のレンジとVWAPで順張り押し目シグナルを判定
         or_hi = float(np.max(hi[:12]))
-        or_lo = float(np.min(lo[:12]))
         typ = (hi + lo + cl) / 3.0
         vwap_arr = np.cumsum(typ * vo) / np.cumsum(vo)
 
@@ -251,9 +356,11 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
         entry_hm = "-"
         tp_px = 0.0
         sl_px = 0.0
+        sl_dist = 0.0
         half_done = False
         half_px = 0.0
         net_ret = 0.0
+        r_mult = 0.0
         exit_px = 0.0
         outcome = "⚪ 条件未達・見送り (NO TRADE)"
         rcat = "NOTRADE"
@@ -275,14 +382,16 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
                 sl_fill = sl_px * 0.9995
                 exit_px = (0.5 * half_px + 0.5 * sl_fill) if half_done else sl_fill
                 net_ret = ((exit_px - entry_px) / entry_px) - COST_RATE
-                rcat = "WIN" if net_ret > 0.002 else ("SCRATCH" if net_ret > -0.002 else "LOSE")
-                outcome = f"{'⭕ 50%利確後建値撤退' if rcat != 'LOSE' else '🛡️ 逆指値損切'} ({net_ret*100:+.2f}%)"
+                r_mult = net_ret / max(sl_dist / entry_px, 0.003)
+                rcat = "WIN" if r_mult >= 0.15 else ("SCRATCH" if r_mult > -0.15 else "LOSE")
+                outcome = f"{'⭕ 50%利確後建値撤退' if rcat != 'LOSE' else '🛡️ 逆指値損切'} ({r_mult:+.2f}R)"
                 break
             if hi[i] >= tp_px:
                 exit_px = (0.5 * half_px + 0.5 * tp_px) if half_done else tp_px
                 net_ret = ((exit_px - entry_px) / entry_px) - COST_RATE
+                r_mult = net_ret / max(sl_dist / entry_px, 0.003)
                 rcat = "WIN"
-                outcome = f"⭕ 目標TP到達完遂 ({net_ret*100:+.2f}%)"
+                outcome = f"⭕ 目標TP到達完遂 (+{r_mult:.2f}R)"
                 break
             if not half_done and hi[i] >= half_trig:
                 half_done = True
@@ -293,40 +402,57 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
             close_fill = float(cl[-1]) * 0.9995
             exit_px = (0.5 * half_px + 0.5 * close_fill) if half_done else close_fill
             net_ret = ((exit_px - entry_px) / entry_px) - COST_RATE
-            rcat = "WIN" if net_ret > 0.002 else ("LOSE" if net_ret < -0.002 else "SCRATCH")
-            outcome = f"{'⭕ UTC引け利確' if rcat == 'WIN' else ('🛡️ UTC引け損切' if rcat == 'LOSE' else '⚖️ 建値撤退')} ({net_ret*100:+.2f}%)"
+            r_mult = net_ret / max(sl_dist / entry_px, 0.003)
+            rcat = "WIN" if r_mult >= 0.15 else ("LOSE" if r_mult <= -0.15 else "SCRATCH")
+            outcome = f"{'⭕ UTC引け利確' if rcat == 'WIN' else ('🛡️ UTC引け損切' if rcat == 'LOSE' else '⚖️ 建値撤退')} ({r_mult:+.2f}R)"
 
         prof_jpy = 0.0 if rcat == "NOTRADE" else round(entry_px * qty * usdjpy * net_ret, 0)
         rows_out.append({
             "date": d_str,
             "entry_hm": entry_hm,
+            "plan_short": f"{spec['pfx'][:4]}(OR+VWAP)",
             "entry_str": fmt_usdt(entry_px) if rcat != "NOTRADE" else "待機",
             "exit_str": fmt_usdt(exit_px) if rcat != "NOTRADE" else "未約定",
             "outcome": outcome,
             "result_category": rcat,
             "return_pct": round(net_ret * 100.0, 2),
+            "r_mult": round(r_mult, 2),
             "profit_jpy": prof_jpy,
         })
 
     traded = [r for r in rows_out if r["result_category"] != "NOTRADE"]
     wins = sum(1 for r in traded if r["result_category"] == "WIN")
     loses = sum(1 for r in traded if r["result_category"] == "LOSE")
+    scratches = sum(1 for r in traded if r["result_category"] == "SCRATCH")
     decisive = wins + loses
     wr = round((wins / decisive) * 100.0, 1) if decisive > 0 else 0.0
     gp = sum(r["profit_jpy"] for r in traded if r["profit_jpy"] > 0)
     gl = abs(sum(r["profit_jpy"] for r in traded if r["profit_jpy"] < 0))
     pf = round(gp / gl, 2) if gl > 0 else (99.0 if gp > 0 else 0.0)
-    rets = [r["return_pct"] for r in traded]
-    sqn = round(float(np.sqrt(len(rets)) * (np.mean(rets) / max(np.std(rets), 1e-4))), 2) if len(rets) >= 3 else 0.0
+    r_list = [r["r_mult"] for r in traded]
+    avg_r = round(float(np.mean(r_list)), 2) if r_list else 0.0
+    sqn = round(float(np.sqrt(len(r_list)) * (np.mean(r_list) / max(np.std(r_list), 1e-4))), 2) if len(r_list) >= 3 else 0.0
+
+    cum_ret, peak_ret, max_dd = 0.0, 0.0, 0.0
+    for tr in reversed(traded):
+        cum_ret += float(tr["return_pct"])
+        if cum_ret > peak_ret:
+            peak_ret = cum_ret
+        dd = peak_ret - cum_ret
+        if dd > max_dd:
+            max_dd = dd
 
     return {
         "win_count": wins,
         "lose_count": loses,
+        "scratch_count": scratches,
         "total_days": len(traded),
         "notrade_count": len(rows_out) - len(traded),
         "actual_win_rate": wr,
         "profit_factor": pf,
         "sqn": sqn,
+        "avg_r": avg_r,
+        "max_dd_pct": round(max_dd, 2),
         "total_profit_jpy": round(sum(r["profit_jpy"] for r in traded), 0),
         "history_rows": rows_out,
     }
@@ -339,6 +465,7 @@ def analyze_crypto_symbol(sym: str, style: str, usdjpy: float, btc_5m: pd.DataFr
     df_5m = fetch_crypto_5m_cached(s, 350)
     df_1d = fetch_crypto_1d_cached(s, 260)
     df_1wk = fetch_crypto_1wk_cached(s, 150)
+    deriv = fetch_crypto_derivatives_metrics(s)
 
     if df_5m is None or df_5m.empty or len(df_5m) < 25:
         return None
@@ -350,7 +477,6 @@ def analyze_crypto_symbol(sym: str, style: str, usdjpy: float, btc_5m: pd.DataFr
     v = np.maximum(df_5m["Volume"].values.astype(float), 1.0)
     cv = float(c[-1])
 
-    # UTC当日VWAP & RVOL
     today_u = now_utc().strftime("%Y-%m-%d")
     d_idx = df_5m.index.strftime("%Y-%m-%d")
     td_mask = (d_idx == today_u)
@@ -358,47 +484,50 @@ def analyze_crypto_symbol(sym: str, style: str, usdjpy: float, btc_5m: pd.DataFr
         tc, th, tl, tv = c[td_mask], h[td_mask], l[td_mask], v[td_mask]
         prev_day_close = float(c[~td_mask][-1]) if np.any(~td_mask) else float(o[td_mask][0])
         vwap_today = float(np.sum(((th + tl + tc) / 3.0) * tv) / max(np.sum(tv), 1.0))
+        or15_hi = float(np.max(th[:min(3, len(th))]))
+        or15_lo = float(np.min(tl[:min(3, len(tl))]))
     else:
         prev_day_close = float(c[-24]) if len(c) >= 24 else float(o[0])
         vwap_today = float(np.sum(((h[-24:] + l[-24:] + c[-24:]) / 3.0) * v[-24:]) / max(np.sum(v[-24:]), 1.0))
+        or15_hi = float(np.max(h[-12:]))
+        or15_lo = float(np.min(l[-12:]))
 
-    day_ret = round((cv - prev_day_close) / max(prev_day_close, 1e-8) * 100.0, 2)
+    day_ret = round((cv - prev_day_close) / max(prev_day_close, 1e-12) * 100.0, 2)
     rvol = round(float(np.mean(v[-6:])) / max(float(np.mean(v[-48:-6])) if len(v) >= 48 else float(np.mean(v)), 1.0), 2)
 
-    # 30分イントラデイRS（対BTC超過リターン）
-    stk_30m = (c[-1] - c[-7]) / max(c[-7], 1e-8) * 100.0 if len(c) >= 7 else 0.0
+    stk_30m = (c[-1] - c[-7]) / max(c[-7], 1e-12) * 100.0 if len(c) >= 7 else 0.0
     btc_30m = 0.0
     if s != "BTC" and btc_5m is not None and len(btc_5m) >= 7:
         bc = btc_5m["Close"].values.astype(float)
-        btc_30m = (bc[-1] - bc[-7]) / max(bc[-7], 1e-8) * 100.0
+        btc_30m = (bc[-1] - bc[-7]) / max(bc[-7], 1e-12) * 100.0
     rs_30m = round(stk_30m - btc_30m, 2)
 
-    # RSI(14) & CLV資金フローZスコア
     diffs = np.diff(c[-30:])
     g, ls = np.maximum(diffs, 0.0), np.maximum(-diffs, 0.0)
-    rsi = round(float(np.clip(100.0 - (100.0 / (1.0 + float(np.mean(g[-14:])) / max(float(np.mean(ls[-14:])), 1e-8))), 5.0, 95.0)), 1)
-    clv = (2.0 * c[-20:] - h[-20:] - l[-20:]) / np.maximum(h[-20:] - l[-20:], 1e-8)
+    rsi = round(float(np.clip(100.0 - (100.0 / (1.0 + float(np.mean(g[-14:])) / max(float(np.mean(ls[-14:])), 1e-12))), 5.0, 95.0)), 1)
+    clv = (2.0 * c[-20:] - h[-20:] - l[-20:]) / np.maximum(h[-20:] - l[-20:], 1e-12)
     sf = clv * v[-20:]
     ofi_z = round(float(np.clip((float(np.mean(sf[-6:])) - float(np.mean(sf))) / max(float(np.std(sf)), 1.0), -3.0, 3.0)), 2)
 
-    # 効率性ER & 上ヒゲ拒絶圧力
     er_n = min(20, len(c) - 1)
-    eff_pct = int(np.clip(round(abs(c[-1] - c[-1 - er_n]) / max(float(np.sum(np.abs(np.diff(c[-1 - er_n:])))), 1e-8) * 100.0), 1, 99))
-    u_wick = round(float(np.clip(np.mean((h[-12:] - np.maximum(o[-12:], c[-12:])) / np.maximum(h[-12:] - l[-12:], 1e-8)) * 100.0, 0.0, 100.0)), 1)
+    eff_pct = int(np.clip(round(abs(c[-1] - c[-1 - er_n]) / max(float(np.sum(np.abs(np.diff(c[-1 - er_n:])))), 1e-12) * 100.0), 1, 99))
+    u_wick = round(float(np.clip(np.mean((h[-12:] - np.maximum(o[-12:], c[-12:])) / np.maximum(h[-12:] - l[-12:], 1e-12)) * 100.0, 0.0, 100.0)), 1)
 
-    # 第2層：日足トレンド & ATR14 & 上値出来高構造(LVN/HVN)
-    daily_score, ma25_val, ma75_val, daily_atr = 50, cv, cv, cv * 0.03
+    daily_score, ma25_val, ma75_val, ma200_val, daily_atr = 50, cv, cv, cv, cv * 0.03
     ma_align_lbl = "MA均衡"
     vp_struct_lbl = "⚖️ 標準出来高分布"
     hvn_wall_px = 0.0
+    recent_close_60 = []
     if df_1d is not None and len(df_1d) >= 25:
         dc = df_1d["Close"].values.astype(float)
         dh = df_1d["High"].values.astype(float)
         dl = df_1d["Low"].values.astype(float)
         dv = np.maximum(df_1d["Volume"].values.astype(float), 1.0)
+        recent_close_60 = [float(x) for x in dc[-60:]]
         ma5_v = float(np.mean(dc[-5:]))
         ma25_val = float(np.mean(dc[-25:]))
         ma75_val = float(np.mean(dc[-min(75, len(dc)):]))
+        ma200_val = float(np.mean(dc[-min(200, len(dc)):]))
         bull_po = bool(cv > ma5_v > ma25_val > ma75_val)
         ma_align_lbl = "🔥 強気PO(C>5>25>75)" if bull_po else ("📈 MA25上トレンド" if cv >= ma25_val else "📉 MA25割れ調整")
         daily_score = int(np.clip(50 + (18 if bull_po else (8 if cv >= ma25_val else -10)) + (6 if cv >= ma75_val else -5), 10, 99))
@@ -406,9 +535,8 @@ def analyze_crypto_symbol(sym: str, style: str, usdjpy: float, btc_5m: pd.DataFr
         tr = np.maximum(dh - dl, np.maximum(np.abs(dh - prev_dc), np.abs(dl - prev_dc)))
         daily_atr = max(float(np.mean(tr[-14:])), cv * 0.018)
 
-        # Volume Profile (LVN / HVN)
         hi_1y, lo_1y = float(np.max(dh[-180:])), float(np.min(dl[-180:]))
-        bins = np.linspace(lo_1y, hi_1y + 1e-8, 21)
+        bins = np.linspace(lo_1y, hi_1y + 1e-12, 21)
         vp_hist = np.bincount(np.clip(np.digitize((dh[-180:] + dl[-180:] + dc[-180:]) / 3.0, bins) - 1, 0, 19), weights=dv[-180:], minlength=20)
         vp_mean = max(float(np.mean(vp_hist)), 1.0)
         above_bins = [bi for bi in range(20) if bins[bi + 1] >= cv * 1.015 and bins[bi] <= cv * 1.12]
@@ -417,12 +545,11 @@ def analyze_crypto_symbol(sym: str, style: str, usdjpy: float, btc_5m: pd.DataFr
         elif above_bins:
             hvn_cands = [bi for bi in above_bins if vp_hist[bi] >= vp_mean * 1.8]
             if hvn_cands:
-                hvn_wall_px = float(bins[min(hvn_cands)])
+                hvn_wall_px = round_crypto_px(float(bins[min(hvn_cands)]))
                 vp_struct_lbl = f"🧱 直上しこり壁(HVN: {fmt_usdt(hvn_wall_px)})"
             elif float(np.mean([vp_hist[bi] for bi in above_bins])) <= vp_mean * 0.45:
                 vp_struct_lbl = "🚀 上値真空地帯(LVN・青天井)"
 
-    # 第1層：週足大局（POC & 成長率）
     weekly_score, poc_1wk, cagr_wk = 50, cv, 0.0
     if df_1wk is not None and len(df_1wk) >= 12:
         wc = df_1wk["Close"].values.astype(float)
@@ -430,14 +557,13 @@ def analyze_crypto_symbol(sym: str, style: str, usdjpy: float, btc_5m: pd.DataFr
         wl = df_1wk["Low"].values.astype(float)
         wv = np.maximum(df_1wk["Volume"].values.astype(float), 1.0)
         yrs = max(len(wc) / 52.0, 0.25)
-        cagr_wk = round(float(np.clip(((wc[-1] / max(wc[0], 1e-8)) ** (1.0 / yrs) - 1.0) * 100.0, -70.0, 250.0)), 1)
-        wbins = np.linspace(float(np.min(wl)), float(np.max(wh)) + 1e-8, 16)
+        cagr_wk = round(float(np.clip(((wc[-1] / max(wc[0], 1e-12)) ** (1.0 / yrs) - 1.0) * 100.0, -70.0, 250.0)), 1)
+        wbins = np.linspace(float(np.min(wl)), float(np.max(wh)) + 1e-12, 16)
         wprof = np.bincount(np.clip(np.digitize((wh + wl + wc) / 3.0, wbins) - 1, 0, 14), weights=wv, minlength=15)
         pbin = int(np.argmax(wprof))
-        poc_1wk = float((wbins[pbin] + wbins[pbin + 1]) * 0.5)
+        poc_1wk = round_crypto_px(float((wbins[pbin] + wbins[pbin + 1]) * 0.5))
         weekly_score = int(np.clip(50 + (12 if cv >= poc_1wk else -6) + np.clip(cagr_wk * 0.4, -15, 22), 10, 99))
 
-    # 3大コア・エンジンスコア統合
     core_vol_sc = float(np.clip(45 + eff_pct * 0.45 + (10 if rvol >= 1.2 else 0), 10, 98))
     core_inst_sc = float(np.clip(50 + ofi_z * 14.0 + (8 if rs_30m >= 0.5 else 0), 10, 98))
     core_mom_sc = float(np.clip(42 + min(rvol, 4.0) * 12.0 + max(day_ret, 0.0) * 2.2, 10, 98))
@@ -454,27 +580,23 @@ def analyze_crypto_symbol(sym: str, style: str, usdjpy: float, btc_5m: pd.DataFr
 
     tech_win = round(float(np.clip(w_sum / max(w_tot, 1.0), 10.0, 97.5)), 1)
 
-    # 関連ニュース反応
     rel_news = [n for n in news_items if s in n.get("title", "").upper() or meta["name"].split(" ")[0].upper() in n.get("title", "").upper()]
-    news_adj = 0.0
-    if rel_news:
-        news_adj = 4.5 if rel_news[0]["sent"] == "POS" else (-6.5 if rel_news[0]["sent"] == "NEG" else 1.5)
+    news_adj = (4.5 if rel_news[0]["sent"] == "POS" else (-6.5 if rel_news[0]["sent"] == "NEG" else 1.5)) if rel_news else 0.0
+    fr_adj = 2.5 if (deriv.get("valid") and deriv["funding_rate_pct"] <= -0.015) else (-3.0 if (deriv.get("valid") and deriv["funding_rate_pct"] >= 0.05) else 0.0)
 
-    # TP / SL / ロット（現物LONG専用・円予算ベース）
     sl_dist = float(np.clip(daily_atr * float(spec["atr_sl_mult"]), cv * spec["sl_min_pct"], cv * spec["sl_max_pct"]))
     tp_dist = float(np.clip(sl_dist * float(spec.get("rr_mult", 2.0)), cv * spec["tp_min_pct"], cv * spec["tp_max_pct"]))
-    sl_px = max(cv - sl_dist, cv * 0.3)
-    tp_px = cv + tp_dist
+    sl_px = round_crypto_px(max(cv - sl_dist, cv * 0.3))
+    tp_px = round_crypto_px(cv + tp_dist)
     if hvn_wall_px > cv and tp_px > hvn_wall_px:
-        tp_px = max(hvn_wall_px * 0.995, cv + sl_dist * 1.35)
+        tp_px = round_crypto_px(max(hvn_wall_px * 0.995, cv + sl_dist * 1.35))
 
     risk_jpy = float(total_cap_jpy) * (float(risk_pct) / 100.0)
     risk_per_unit_jpy = max((cv - sl_px) * usdjpy, cv * usdjpy * 0.005)
     raw_qty = (risk_jpy / risk_per_unit_jpy) * float(spec["lot_mul"])
-    max_qty = float(total_cap_jpy) / max(cv * usdjpy, 1e-4)
+    max_qty = float(total_cap_jpy) / max(cv * usdjpy, 1e-6)
     opt_qty = max(0.0001, min(raw_qty, max_qty))
 
-    # 5条件実戦適格ゲート（現物LONG専用）
     c1_mtf = bool(cv >= vwap_today * 0.996 and cv >= ma25_val * 0.985)
     c2_er = bool(eff_pct >= 26)
     c3_flow = bool(ofi_z >= -0.15)
@@ -482,8 +604,7 @@ def analyze_crypto_symbol(sym: str, style: str, usdjpy: float, btc_5m: pd.DataFr
     c5_wick = bool(u_wick < 48.0)
     exec_score = int(c1_mtf) + int(c2_er) + int(c3_flow) + int(c4_rvol) + int(c5_wick)
 
-    # リークフリー検証
-    wf = _run_crypto_walk_forward(df_5m, df_1d, s, style, usdjpy, opt_qty)
+    wf = _run_crypto_walk_forward(df_5m, s, style, usdjpy, opt_qty)
     ft_bonus = 0.0
     if wf["total_days"] >= 3:
         if wf["actual_win_rate"] < 42.0 or wf["profit_factor"] < 0.90:
@@ -492,14 +613,13 @@ def analyze_crypto_symbol(sym: str, style: str, usdjpy: float, btc_5m: pd.DataFr
         elif wf["actual_win_rate"] >= 58.0 and wf["profit_factor"] >= 1.4:
             ft_bonus = 5.0
 
-    expect_pct = round(float(np.clip(tech_win * 0.86 + ofi_z * 3.5 + rs_30m * 1.2 + news_adj + ft_bonus + 5.0, 8.0, 98.5)), 1)
+    expect_pct = round(float(np.clip(tech_win * 0.86 + ofi_z * 3.5 + rs_30m * 1.2 + news_adj + fr_adj + ft_bonus + 5.0, 8.0, 98.5)), 1)
     exec_grade = (
         "🟢 Grade-A: 即時現物買い適格（全5条件クリア）" if exec_score >= 5
         else ("🔵 Grade-B: 標準執行（VWAP押し目引きつけ）" if exec_score == 4
               else "🟡 Grade-C: 様子見・押し目待機（無理な飛びつき厳禁）")
     )
 
-    # DEEP DIVE 連携結果があれば統合期待度を算出
     sh_intel = load_symbol_intel(s)
     dd_res = sh_intel.get("dd_result") if isinstance(sh_intel.get("dd_result"), dict) else None
     has_dd = bool(dd_res)
@@ -510,19 +630,25 @@ def analyze_crypto_symbol(sym: str, style: str, usdjpy: float, btc_5m: pd.DataFr
         "name": meta["name"],
         "genre": meta["genre"],
         "theme": meta["theme"],
-        "raw_close": cv,
-        "raw_vwap": vwap_today,
+        "raw_close": round_crypto_px(cv),
+        "raw_vwap": round_crypto_px(vwap_today),
         "raw_tp": tp_px,
         "raw_sl": sl_px,
+        "or15_high": round_crypto_px(or15_hi),
+        "or15_low": round_crypto_px(or15_lo),
+        "hvn_wall_px": hvn_wall_px,
+        "ma25_str": fmt_usdt(ma25_val),
+        "ma75_str": fmt_usdt(ma75_val),
+        "ma200_str": fmt_usdt(ma200_val),
         "price_usdt": fmt_usdt(cv),
         "price_jpy": fmt_jpy(cv, usdjpy),
         "vwap_usdt": fmt_usdt(vwap_today),
         "tp_usdt": fmt_usdt(tp_px),
         "tp_jpy": fmt_jpy(tp_px, usdjpy),
-        "tp_pct": round((tp_px - cv) / cv * 100.0, 2),
+        "tp_pct": round((tp_px - cv) / max(cv, 1e-12) * 100.0, 2),
         "sl_usdt": fmt_usdt(sl_px),
         "sl_jpy": fmt_jpy(sl_px, usdjpy),
-        "sl_pct": round((sl_px - cv) / cv * 100.0, 2),
+        "sl_pct": round((sl_px - cv) / max(cv, 1e-12) * 100.0, 2),
         "diff": day_ret,
         "rvol": rvol,
         "rs_30m": rs_30m,
@@ -541,20 +667,22 @@ def analyze_crypto_symbol(sym: str, style: str, usdjpy: float, btc_5m: pd.DataFr
         "fusion_expect_pct": fusion_expect,
         "has_dd": has_dd,
         "dd_res": dd_res or {},
+        "deriv": deriv,
         "exec_score": exec_score,
         "exec_grade": exec_grade,
         "qty": opt_qty,
         "pos_jpy": round(opt_qty * cv * usdjpy, 0),
         "style_name": spec["pfx"],
+        "beg_title": spec["beg_title"],
         "dur": spec["dur"],
         "forward_test": wf,
         "rel_news": rel_news,
+        "recent_close_60": recent_close_60,
     }
 
 @st.cache_data(ttl=60)
 def scan_crypto_universe(style: str, usdjpy: float, total_cap_jpy: float, risk_pct: float, boosts_tuple: tuple) -> list:
     active_boosts = set(boosts_tuple)
-    # 取引所全USDT現物ランキングから急動意銘柄を最大8銘柄追加発掘
     universe = list(CRYPTO_CORE_TICKERS)
     seen = {x[0] for x in universe}
     for tk in fetch_exchange_spot_tickers()[:18]:
@@ -589,27 +717,187 @@ def scan_crypto_universe(style: str, usdjpy: float, total_cap_jpy: float, risk_p
     return results
 
 # =========================================================================
-# 4. 5名クオンツ監査官AI合議 ＆ カード描画
+# 4. フォーカス画面用 SVGチャート2種 ＋ リッチ結論HTML（株式版同等情報密度）
 # =========================================================================
-def generate_crypto_council(r: dict, uq: str = "") -> tuple:
+def build_crypto_intraday_svg(df_5m: pd.DataFrame, r: dict) -> str:
+    try:
+        if df_5m is None or df_5m.empty:
+            return ""
+        sub = df_5m.tail(48).copy()
+        o, h, l, c, v = [sub[col].values.astype(float) for col in ("Open", "High", "Low", "Close", "Volume")]
+        n = len(c)
+        if n < 5:
+            return ""
+        typ = (h + l + c) / 3.0
+        vwap_arr = np.cumsum(typ * np.maximum(v, 1.0)) / np.cumsum(np.maximum(v, 1.0))
+        cv, tp, sl = float(r["raw_close"]), float(r["raw_tp"]), float(r["raw_sl"])
+        p_min = min(float(np.min(l)), sl) * 0.998
+        p_max = max(float(np.max(h)), tp) * 1.002
+        span = max(p_max - p_min, 1e-12)
+        W, H, chart_r = 420.0, 210.0, 325.0
+        def to_y(val): return round(188.0 - ((val - p_min) / span) * 165.0, 1)
+        def to_x(idx): return round(16.0 + (idx / max(n - 1, 1)) * (chart_r - 20.0), 1)
+
+        bar_w = max(2.2, min(6.5, (chart_r - 20.0) / max(n * 1.45, 1.0)))
+        candles, vpts = "", []
+        for i in range(n):
+            cx = to_x(i)
+            yo, yh, yl, yc = to_y(o[i]), to_y(h[i]), to_y(l[i]), to_y(c[i])
+            col = "#10b981" if c[i] >= o[i] else "#ef4444"
+            candles += f'<line x1="{cx}" y1="{yh}" x2="{cx}" y2="{yl}" stroke="{col}" stroke-width="1"/><rect x="{round(cx-bar_w/2,1)}" y="{min(yo,yc)}" width="{round(bar_w,1)}" height="{max(abs(yc-yo),1.4)}" fill="{col}"/>'
+            vpts.append(f"{cx},{to_y(vwap_arr[i])}")
+
+        y_tp, y_sl = to_y(tp), to_y(sl)
+        return (
+            f'<div class="svg-chart-wrap">'
+            f'<div style="font-size:11px;font-weight:800;color:#38bdf8;margin-bottom:4px;">📊 直近5分足ローソク × UTC当日VWAP × TP/SLガード</div>'
+            f'<svg viewBox="0 0 {int(W)} {int(H)}" width="100%" style="max-height:215px;display:block;">'
+            f'{candles}'
+            f'<polyline fill="none" stroke="#38bdf8" stroke-width="1.8" points="{" ".join(vpts)}"/>'
+            f'<line x1="14" y1="{y_tp}" x2="{chart_r}" y2="{y_tp}" stroke="#10b981" stroke-width="1.2" stroke-dasharray="4,2"/>'
+            f'<text x="{chart_r-2}" y="{max(12.0, y_tp-2)}" fill="#6ee7b7" font-size="8.5" font-weight="bold" text-anchor="end">TP {fmt_usdt(tp)}</text>'
+            f'<line x1="14" y1="{y_sl}" x2="{chart_r}" y2="{y_sl}" stroke="#ef4444" stroke-width="1.2" stroke-dasharray="4,2"/>'
+            f'<text x="{chart_r-2}" y="{min(204.0, y_sl+9)}" fill="#fca5a5" font-size="8.5" font-weight="bold" text-anchor="end">SL {fmt_usdt(sl)}</text>'
+            f'</svg></div>'
+        )
+    except Exception:
+        return ""
+
+def build_crypto_forecast_svg(r: dict) -> str:
+    try:
+        cv = float(r["raw_close"])
+        tp = float(r["raw_tp"])
+        sl = float(r["raw_sl"])
+        vwap = float(r["raw_vwap"])
+        ent = round_crypto_px(min(cv, vwap))
+        half_p = round_crypto_px(ent + (ent - sl))
+        xs = [45.0, 135.0, 225.0, 305.0]
+        ys_px = [cv, ent, half_p, tp]
+        p_min, p_max = min(ys_px + [sl]) * 0.996, max(ys_px + [tp]) * 1.004
+        span = max(p_max - p_min, 1e-12)
+        def to_y(v): return round(155.0 - ((v - p_min) / span) * 125.0, 1)
+        ys = [to_y(v) for v in ys_px]
+        y_tp, y_half, y_sl = to_y(tp), to_y(half_p), to_y(sl)
+        path_d = f"M {xs[0]} {ys[0]} Q {round((xs[0]+xs[1])/2,1)} {ys[1]}, {xs[1]} {ys[1]} Q {round((xs[1]+xs[2])/2,1)} {ys[2]}, {xs[2]} {ys[2]} T {xs[3]} {ys[3]}"
+        return (
+            f'<div class="svg-chart-wrap" style="border-color:rgba(16,185,129,0.45);">'
+            f'<div style="font-size:10.5px;font-weight:800;color:#6ee7b7;margin-bottom:4px;">🗺️ 24時間想定値動きナビ（現物押し目買い → +1.0R半分利確 → TP到達）</div>'
+            f'<svg viewBox="0 0 360 180" width="100%" style="max-height:185px;display:block;">'
+            f'<line x1="30" y1="{y_tp}" x2="345" y2="{y_tp}" stroke="#10b981" stroke-width="1.2" stroke-dasharray="4,3"/>'
+            f'<text x="342" y="{max(12.0, y_tp-3)}" fill="#6ee7b7" font-size="8.5" font-weight="bold" text-anchor="end">🎯 TP ({fmt_usdt(tp)})</text>'
+            f'<line x1="30" y1="{y_half}" x2="345" y2="{y_half}" stroke="#facc15" stroke-width="1" stroke-dasharray="3,3"/>'
+            f'<text x="342" y="{max(22.0, y_half-3)}" fill="#fde047" font-size="8.5" font-weight="bold" text-anchor="end">💰 +1.0R ({fmt_usdt(half_p)})</text>'
+            f'<line x1="30" y1="{y_sl}" x2="345" y2="{y_sl}" stroke="#ef4444" stroke-width="1.3" stroke-dasharray="4,2"/>'
+            f'<text x="342" y="{min(175.0, y_sl+11)}" fill="#fca5a5" font-size="8.5" font-weight="bold" text-anchor="end">🛡️ SL ({fmt_usdt(sl)})</text>'
+            f'<path d="{path_d}" fill="none" stroke="#34d399" stroke-width="2.5" stroke-dasharray="5,3"/>'
+            f'<circle cx="{xs[0]}" cy="{ys[0]}" r="4" fill="#94a3b8"/><text x="{xs[0]}" y="{max(12.0, ys[0]-6)}" fill="#cbd5e1" font-size="8.5" text-anchor="middle">現在値</text>'
+            f'<circle cx="{xs[1]}" cy="{ys[1]}" r="5" fill="#38bdf8"/><text x="{xs[1]}" y="{min(174.0, ys[1]+13)}" fill="#7dd3fc" font-size="8.5" font-weight="bold" text-anchor="middle">🛒 押目買い ({fmt_usdt(ent)})</text>'
+            f'<circle cx="{xs[2]}" cy="{ys[2]}" r="4.5" fill="#facc15"/><text x="{xs[2]}" y="{max(12.0, ys[2]-6)}" fill="#fde047" font-size="8.5" text-anchor="middle">+1.0R利確</text>'
+            f'<circle cx="{xs[3]}" cy="{ys[3]}" r="5" fill="#10b981"/><text x="{xs[3]}" y="{max(12.0, ys[3]-6)}" fill="#6ee7b7" font-size="8.5" font-weight="bold" text-anchor="middle">TP到達</text>'
+            f'</svg></div>'
+        )
+    except Exception:
+        return ""
+
+def build_crypto_verdict_html(r: dict, usdjpy: float) -> str:
+    sym = r["symbol"]
+    wf = r["forward_test"]
+    hist_rows = wf.get("history_rows", [])
+    cv, tp, sl, vwap = float(r["raw_close"]), float(r["raw_tp"]), float(r["raw_sl"]), float(r["raw_vwap"])
+    ent = round_crypto_px(min(cv, vwap))
+    half_p = round_crypto_px(ent + (ent - sl))
+    qty = float(r["qty"])
+    half_q = qty * 0.5
+    deriv = r.get("deriv") or {}
+
+    # 累積リターンSVG（エクイティカーブ）
+    traded = [x for x in reversed(hist_rows) if x.get("result_category") != "NOTRADE"]
+    eq_svg = ""
+    if traded:
+        cum_v = [0.0]
+        acc = 0.0
+        for tr in traded:
+            acc += float(tr.get("return_pct", 0.0))
+            cum_v.append(round(acc, 2))
+        cmin, cmax = min(cum_v), max(cum_v)
+        sp = max(cmax - cmin, 0.5)
+        pts = [f"{round(10+(i/max(len(cum_v)-1,1))*320,1)},{round(55-((v-cmin)/sp)*42,1)}" for i, v in enumerate(cum_v)]
+        lcol = "#10b981" if cum_v[-1] >= 0 else "#ef4444"
+        eq_svg = (
+            f'<div style="background:rgba(15,23,42,0.65);border:1px solid rgba(56,189,248,0.25);border-radius:8px;padding:7px 9px;margin-bottom:7px;">'
+            f'<svg viewBox="0 0 340 66" width="100%" style="max-height:70px;display:block;">'
+            f'<polyline fill="none" stroke="{lcol}" stroke-width="2.2" points="{" ".join(pts)}"/>'
+            f'<text x="12" y="12" fill="#94a3b8" font-size="8.5">累積リターン推移 ({len(traded)}戦)</text>'
+            f'<text x="328" y="12" fill="{lcol}" font-size="9.5" font-weight="bold" text-anchor="end">{cum_v[-1]:+.2f}%</text>'
+            f'</svg></div>'
+        )
+
+    rows_html = ""
+    for hr in hist_rows[:14]:
+        rcat = hr.get("result_category", "NOTRADE")
+        rc = "#10b981" if rcat == "WIN" else ("#ef4444" if rcat == "LOSE" else ("#fde047" if rcat == "SCRATCH" else "#94a3b8"))
+        ret_s = "-" if rcat == "NOTRADE" else f"{hr['return_pct']:+.2f}%"
+        prof_s = "未約定" if rcat == "NOTRADE" else f"{hr['profit_jpy']:+,.0f}円"
+        rows_html += f"<tr><td>{hr['date']} {hr['entry_hm']}</td><td>{html.escape(hr['plan_short'])}</td><td>{hr['entry_str']} → {hr['exit_str']}</td><td style='color:{rc};font-weight:800;'>{html.escape(hr['outcome'])}</td><td style='color:{rc};font-weight:800;'>{ret_s} ({prof_s})</td></tr>"
+
+    tot_jpy = wf["total_profit_jpy"]
+    tot_col = "#10b981" if tot_jpy >= 0 else "#ef4444"
+
+    return (
+        f'<div class="order-ticket-box">'
+        f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px;">'
+        f'<span style="font-size:12.5px;font-weight:900;color:#38bdf8;">📱 現物取引所即発注用・OCOオーダーチケットBOX（{r["style_name"]}）</span>'
+        f'<span style="font-size:10px;color:#fde047;font-weight:700;">現物SPOT LONG専用・逆指値同時セット推奨</span></div>'
+        f'<div class="order-ticket-grid">'
+        f'<div class="order-ticket-cell"><div style="font-size:9.5px;color:#94a3b8;">① 購入数量 ＆ 円換算予算</div><div style="font-size:11.5px;font-weight:900;color:#6ee7b7;">{fmt_qty(qty)} {sym} (¥{r["pos_jpy"]:,.0f})</div></div>'
+        f'<div class="order-ticket-cell"><div style="font-size:9.5px;color:#94a3b8;">② 推奨押し目買い目安</div><div style="font-size:11.5px;font-weight:800;color:#f8fafc;">{fmt_usdt(ent)} ({fmt_jpy(ent, usdjpy)})</div></div>'
+        f'<div class="order-ticket-cell"><div style="font-size:9.5px;color:#fde047;">③ +1.0R 半分利確ライン</div><div style="font-size:11.5px;font-weight:800;color:#fde047;">{fmt_usdt(half_p)} ({fmt_qty(half_q)} {sym}利確)</div></div>'
+        f'<div class="order-ticket-cell"><div style="font-size:9.5px;color:#10b981;">④ 最終利確目標 (TP指値)</div><div style="font-size:11.5px;font-weight:900;color:#10b981;">{r["tp_usdt"]} ({r["tp_jpy"]})</div></div>'
+        f'<div class="order-ticket-cell"><div style="font-size:9.5px;color:#ef4444;">⑤ 必須・逆指値ライン (SL)</div><div style="font-size:11.5px;font-weight:900;color:#ef4444;">{r["sl_usdt"]} ({r["sl_jpy"]})</div></div>'
+        f'</div></div>'
+        f'<div style="background:rgba(14,165,233,0.14);border:1px solid rgba(14,165,233,0.4);border-radius:8px;padding:8px 11px;margin-bottom:8px;font-size:11.5px;line-height:1.65;color:#e0f2fe;">'
+        f'<b>🧬 3階層MTF ＆ 先物需給(FR/OI)統合診断:</b><br>'
+        f'・<b>第1層（週足サイクル）:</b> 週足POC=<b>{r["poc_1wk_str"]}</b> ｜ 年率成長率=<b>{r["cagr_wk"]:+.1f}%</b> ｜ 週足スコア=<b>{r["weekly_score"]}点</b><br>'
+        f'・<b>第2層（日足トレンド）:</b> <b>{html.escape(r["ma_align"])}</b>（MA25={r["ma25_str"]} / MA75={r["ma75_str"]}）｜ 上値構造=<b>{html.escape(r["vp_struct"])}</b><br>'
+        f'・<b>第3層（5分足＆先物需給）:</b> UTC当日VWAP=<b>{r["vwap_usdt"]}</b> ｜ 対BTC 30mRS=<b>{r["rs_30m"]:+.2f}%</b> ｜ <b>{html.escape(deriv.get("edge_label", "現物需給標準"))}</b>'
+        f'</div>'
+        f'<div class="beginner-action-box">'
+        f'<b>🔰 {html.escape(r["name"])} {html.escape(r["beg_title"])}</b><br>'
+        f'<b>💡 1. なぜ今この銘柄に注目なのか？</b><br>週足POC（{r["poc_1wk_str"]}）および日足25日線（{r["ma25_str"]}）に支えられ、対BTC超過リターン（{r["rs_30m"]:+.2f}%）で資金が流入しています。<br>'
+        f'<b>🛒 2. 失敗しない注文の出し方（2段階DCA押し目買い）</b><br>高値掴みを防ぐため成行飛びつきは避け、まずUTC当日VWAP付近（<b>{fmt_usdt(ent)}</b>）で予算の50%（<b>{fmt_qty(half_q)} {sym}</b>）を指値買いし、急落ヒゲに備えてSL手前にも残り50%を構えます。<br>'
+        f'<b>💰 3. どこで利益確定する？</b><br>損切り幅と同じ利益（<b>{fmt_usdt(half_p)} / +1.0R</b>）に到達したら保有数量の50%を利確し、残りの逆指値を買値（建値）へ引き上げてノーリスクで最終目標（<b>{r["tp_usdt"]}</b>）を狙います。<br>'
+        f'<b>🛡️ 4. 資産を守る保険（逆指値SL）</b><br>24時間相場では寝ている間の急変があるため、約定と同時に必ず <b>{r["sl_usdt"]}（{r["sl_jpy"]}）</b> に逆指値（ストップ注文）を設定してください。'
+        f'{build_crypto_forecast_svg(r)}'
+        f'</div>'
+        f'<div style="background:rgba(2,6,23,0.85);border:1px solid rgba(56,189,248,0.35);border-radius:8px;padding:10px 12px;margin-top:10px;">'
+        f'<div style="font-size:12px;font-weight:800;color:#38bdf8;margin-bottom:4px;">📊 直近14日間 完全リークフリー検証（手数料0.15%反映・現物LONG）</div>'
+        f'<div style="font-size:11px;color:#fde047;margin-bottom:6px;">約定 {wf["total_days"]}戦 / 見送り {wf["notrade_count"]}日 ｜ 実質勝率: <b>{wf["actual_win_rate"]}%</b> ｜ PF: <b>{wf["profit_factor"]}</b> ｜ SQN: <b>{wf["sqn"]}</b> ｜ 累計損益: <b style="color:{tot_col};">{tot_jpy:+,.0f}円</b></div>'
+        f'{eq_svg}'
+        f'<div class="admin-table-container"><table class="admin-table"><thead><tr><th>検証日(UTC)</th><th>戦術</th><th>約定→決済</th><th>結果</th><th>純損益(円換算)</th></tr></thead><tbody>{rows_html}</tbody></table></div>'
+        f'</div>'
+    )
+
+def generate_crypto_council(r: dict, uq: str = "", hist: list = None) -> tuple:
     sym = r["symbol"]
     nm = r["name"]
     st_name = r["style_name"]
     has_key = bool(load_gemini_cfg().get("api_key"))
+    h_str = "\n".join([f"{'ユーザー' if x.get('is_user') else x.get('speaker','')}: {x.get('text','')}" for x in (hist or [])[-6:] if "round" not in x])
 
     if has_key:
         sys_p = (
-            "あなたは暗号資産（現物LONG専念）のクオンツ監査委員会5名（IGNIS / TECHNOS / SENTINEL / AEGIS / NEXUS）です。"
-            "以下の実測指標に基づき、論理的かつ簡潔なJSON配列のみ出力してください。"
+            "あなたは暗号資産（現物SPOT LONG専念）のクオンツ監査委員会5名（IGNIS / TECHNOS / SENTINEL / AEGIS / NEXUS）です。"
+            "以下の実測指標とこれまでの会話履歴に基づき、論理的かつ具体的なJSON配列のみ出力してください。"
             '[{"speaker":"アイコン 名前","role_label":"専門スタンス","tone":"agree|doubt|normal","text":"内容"}]'
         )
         user_p = (
             f"銘柄: {sym}/USDT ({nm}) / スタイル: {st_name} / グレード: {r['exec_grade']}\n"
-            f"現在値: {r['price_usdt']} ({r['price_jpy']}) / 前日比: {r['diff']:+.2f}% / 対BTC 30分RS: {r['rs_30m']:+.2f}%\n"
+            f"現在値: {r['price_usdt']} ({r['price_jpy']}) / 24h: {r['diff']:+.2f}% / 対BTC 30mRS: {r['rs_30m']:+.2f}%\n"
             f"VWAP: {r['vwap_usdt']} / TP目標: {r['tp_usdt']} ({r['tp_pct']:+.2f}%) / SL逆指値: {r['sl_usdt']} ({r['sl_pct']:+.2f}%)\n"
-            f"日足: {r['ma_align']} / 出来高構造: {r['vp_struct']} / RVOL: {r['rvol']}x / CLVフローZ: {r['ofi_z']}\n"
+            f"日足: {r['ma_align']} / 出来高構造: {r['vp_struct']} / 先物需給: {r.get('deriv',{}).get('edge_label','-')}\n"
             f"14日検証: 勝率{r['forward_test']['actual_win_rate']}% / PF={r['forward_test']['profit_factor']} / SQN={r['forward_test']['sqn']}\n"
-            f"質問: {uq if uq else '現物買いの優位性とリスク監査合議'}"
+            f"会話履歴:\n{h_str}\n"
+            f"今回の入力: {uq if uq else '現物買いの優位性とリスク監査合議'}"
         )
         raw_txt, used_m = call_real_llm_api(sys_p, user_p, expect_json=True)
         if raw_txt:
@@ -618,46 +906,38 @@ def generate_crypto_council(r: dict, uq: str = "") -> tuple:
                 m = re.search(r"\[.*\]", cleaned, re.DOTALL)
                 parsed = json.loads(m.group(0) if m else cleaned)
                 if isinstance(parsed, list) and parsed:
-                    return parsed, f"🔵 Gemini AI生成クオンツ監査合議 ({used_m})"
+                    return parsed, f"🔵 Gemini AI生成クオンツ監査合議（稼働モデル: {used_m}）"
             except Exception:
                 pass
 
-    # API未接続時フォールバック（統計ルールベース推論）
     wf = r["forward_test"]
-    turns = [
-        {
-            "speaker": "🔥 IGNIS",
-            "role_label": "短期モメンタム執行 [統計推論]",
-            "tone": "agree" if r["diff"] >= 0 else "doubt",
-            "text": f"{sym}/USDTは現在 {r['price_usdt']}（{r['price_jpy']} / 24h {r['diff']:+.2f}%）、対BTC超過リターン(30m RS)は {r['rs_30m']:+.2f}% です。当日VWAP（{r['vwap_usdt']}）付近への押し目反発と陽線確定後の次バー始値で現物買いを執行します。"
-        },
-        {
-            "speaker": "📐 TECHNOS",
-            "role_label": "3階層MTF・出来高構造解析 [統計推論]",
-            "tone": "normal",
-            "text": f"週足POC={r['poc_1wk_str']}（年率{r['cagr_wk']:+.1f}%）×日足「{r['ma_align']}」×上値構造「{r['vp_struct']}」を統合評価。目標TPは {r['tp_usdt']}（{r['tp_jpy']}）に設定しています。"
-        },
-        {
-            "speaker": "👁️ SENTINEL",
-            "role_label": "過熱・しこり壁リスク監査 [統計推論]",
-            "tone": "doubt",
-            "text": f"上ヒゲ拒絶圧力は {r['upper_wick']}%、RSIは {r['rsi']}% です。急騰直後の高値掴みを避け、逆指値 {r['sl_usdt']}（{r['sl_jpy']}）割れでは機械的に撤退します。"
-        },
-        {
-            "speaker": "🛡️ AEGIS",
-            "role_label": "検証・円予算数量管理 [統計推論]",
-            "tone": "agree",
-            "text": f"直近14日リークフリー検証（勝率 {wf['actual_win_rate']}% / PF={wf['profit_factor']} / SQN={wf['sqn']}）と許容リスクから推奨購入数量 {fmt_qty(r['qty'])} {sym}（約¥{r['pos_jpy']:,.0f}）を算出。+1.0R到達時に50%分割利確＋建値ロックを実行します。"
-        },
-        {
-            "speaker": "👑 NEXUS",
-            "role_label": "最終執行裁定統括 [統計推論]",
-            "tone": "normal",
-            "text": f"【{r['exec_grade']}】期待度 {r['fusion_expect_pct']}%。{r['dur']} のルールに従い現物LONGで執行します。"
-        }
-    ]
-    return turns, "⚙️ 統計ルールベース自動推論（API未接続時）"
+    deriv_lbl = r.get("deriv", {}).get("edge_label", "需給中立")
+    if uq:
+        turns = [
+            {"speaker": "🔥 IGNIS", "role_label": "短期モメンタム執行 [統計推論]", "tone": "agree", "text": f"ご質問の点について、{sym}/USDTは現在 {r['price_usdt']}（{r['price_jpy']}）で、UTC当日VWAP（{r['vwap_usdt']}）付近での押し目反発確認後のエントリーが最も期待値が高いです。"},
+            {"speaker": "🛡️ AEGIS", "role_label": "リスク・資金管理 [統計推論]", "tone": "normal", "text": f"逆指値 {r['sl_usdt']}（{r['sl_jpy']}）を厳守し、+1.0R到達時に保有数量（{fmt_qty(r['qty'])} {sym}）の半分を利確して建値ロックすればリスクを限定できます。"},
+        ]
+    else:
+        turns = [
+            {"speaker": "🔥 IGNIS", "role_label": "短期モメンタム執行 [統計推論]", "tone": "agree" if r["diff"] >= 0 else "doubt", "text": f"{sym}/USDTは現在 {r['price_usdt']}（{r['price_jpy']} / 24h {r['diff']:+.2f}%）、対BTC超過リターン(30m RS)は {r['rs_30m']:+.2f}% です。当日VWAP（{r['vwap_usdt']}）付近への押し目反発確認後に現物買いを執行します。"},
+            {"speaker": "📐 TECHNOS", "role_label": "3階層MTF・出来高構造解析 [統計推論]", "tone": "normal", "text": f"週足POC={r['poc_1wk_str']}（年率{r['cagr_wk']:+.1f}%）×日足「{r['ma_align']}」×上値構造「{r['vp_struct']}」を統合評価。目標TPは {r['tp_usdt']}（{r['tp_jpy']}）に設定しています。"},
+            {"speaker": "👁️ SENTINEL", "role_label": "過熱・しこり壁・先物需給監査 [統計推論]", "tone": "doubt", "text": f"上ヒゲ拒絶圧力は {r['upper_wick']}%、RSIは {r['rsi']}%、先物需給は「{deriv_lbl}」です。急騰直後の高値掴みを避け、逆指値 {r['sl_usdt']}（{r['sl_jpy']}）割れでは機械的に撤退します。"},
+            {"speaker": "🛡️ AEGIS", "role_label": "検証・円予算数量管理 [統計推論]", "tone": "agree", "text": f"直近14日リークフリー検証（勝率 {wf['actual_win_rate']}% / PF={wf['profit_factor']} / SQN={wf['sqn']}）と許容リスクから推奨購入数量 {fmt_qty(r['qty'])} {sym}（約¥{r['pos_jpy']:,.0f}）を算出。+1.0R到達時に50%分割利確＋建値ロックを実行します。"},
+            {"speaker": "👑 NEXUS", "role_label": "最終執行裁定統括 [統計推論]", "tone": "normal", "text": f"【{r['exec_grade']}】統合期待度 {r['fusion_expect_pct']}%。{r['dur']} のルールに従い現物LONGで執行します。"},
+        ]
+    return turns, "⚙️ 統計ルールベース自動推論（API未接続時・管理画面からGeminiキー接続でAI対話が有効化されます）"
 
+def _fmt_turn(t: dict) -> str:
+    if "round" in t:
+        return f'<div class="round-divider">{html.escape(t["round"])}</div>'
+    if t.get("is_user"):
+        return f'<div class="chat-bubble-user"><div style="font-weight:800;color:#38bdf8;font-size:11.5px;margin-bottom:3px;">🗣️ あなたの質問・投下レス:</div><div style="color:#ffffff;font-size:12.5px;font-weight:600;">{html.escape(t["text"])}</div></div>'
+    b_cls = {"doubt": "chat-bubble-doubt", "rage": "chat-bubble-rage", "agree": "chat-bubble-agree"}.get(t.get("tone", "normal"), "chat-bubble-ai")
+    return f'<div class="{b_cls}"><div style="font-weight:700;color:#38bdf8;font-size:11px;margin-bottom:2px;">{html.escape(t.get("speaker",""))} <span style="color:#94a3b8;font-size:10px;">[{html.escape(t.get("role_label",""))}]</span></div><div>{html.escape(t.get("text",""))}</div></div>'
+
+# =========================================================================
+# 5. カード描画（株式版と完全同一の横4列アクションドック＋RRトラックバー）
+# =========================================================================
 def render_crypto_card(r: dict, usdjpy: float, rank: int = None, kp: str = "card", is_focused: bool = False):
     sym = r["symbol"]
     dc = "#10b981" if r["diff"] >= 0 else "#ef4444"
@@ -669,15 +949,35 @@ def render_crypto_card(r: dict, usdjpy: float, rank: int = None, kp: str = "card
     ex_badge = f'<span class="pill-badge" style="color:{ex_col};font-weight:800;">{html.escape(r["exec_grade"].split(":")[0])}</span>'
     dd_badge = '<span class="pill-badge" style="background:rgba(249,115,22,0.25);border-color:#f97316;color:#fdba74;font-weight:900;">🔥 DD統合済</span>' if r["has_dd"] else ""
 
+    deriv = r.get("deriv") or {}
+    fr_badge = ""
+    if deriv.get("valid"):
+        fr_v = deriv["funding_rate_pct"]
+        if fr_v <= -0.015:
+            fr_badge = f'<span class="pill-badge" style="background:rgba(16,185,129,0.22);border-color:#10b981;color:#6ee7b7;font-weight:800;">🔥FR {fr_v:+.3f}%</span>'
+        elif fr_v >= 0.05:
+            fr_badge = f'<span class="pill-badge" style="background:rgba(239,68,68,0.22);border-color:#ef4444;color:#fca5a5;font-weight:800;">⚠️FR過熱 {fr_v:+.3f}%</span>'
+
     disp_exp = r["fusion_expect_pct"]
     exp_w = int(np.clip(round(disp_exp), 5, 100))
     wf = r["forward_test"]
     tot_p_jpy = wf["total_profit_jpy"]
     tot_p_col = "#10b981" if tot_p_jpy >= 0 else "#ef4444"
 
+    cv, tp_v, sl_v = float(r["raw_close"]), float(r["raw_tp"]), float(r["raw_sl"])
+    half_v = round_crypto_px(cv + (cv - sl_v))
+    rng_lo, rng_hi = min(sl_v, cv), max(tp_v, cv)
+    span_rr = max(rng_hi - rng_lo, 1e-12)
+    pos_sl = int(np.clip(round(((sl_v - rng_lo) / span_rr) * 100.0), 4, 96))
+    pos_cv = int(np.clip(round(((cv - rng_lo) / span_rr) * 100.0), 4, 96))
+    pos_1r = int(np.clip(round(((half_v - rng_lo) / span_rr) * 100.0), 4, 96))
+    pos_tp = int(np.clip(round(((tp_v - rng_lo) / span_rr) * 100.0), 4, 96))
+
+    svg_block = build_crypto_intraday_svg(fetch_crypto_5m_cached(sym, 120), r) if is_focused else ""
+
     st.markdown(
         f'<div class="rank-card{" card-dd-fused" if r["has_dd"] else ""}">'
-        f'<div class="card-top-meta"><div>{rk_h}{side_badge}{ex_badge}{dd_badge}</div>'
+        f'<div class="card-top-meta"><div>{rk_h}{side_badge}{ex_badge}{dd_badge}{fr_badge}</div>'
         f'<span style="font-size:10px;color:#94a3b8;font-family:\'JetBrains Mono\',monospace;">{html.escape(r["genre"])}</span></div>'
         f'<div class="card-hero-row"><div style="min-width:0;flex:1;">'
         f'<div style="font-size:15.5px;font-weight:800;color:#f8fafc;">{html.escape(r["name"])} <span style="font-size:11.5px;color:#38bdf8;font-family:\'JetBrains Mono\',monospace;">[{sym}/USDT]</span></div>'
@@ -686,7 +986,7 @@ def render_crypto_card(r: dict, usdjpy: float, rank: int = None, kp: str = "card
         f'</div><div class="card-kpi-right">'
         f'<div style="font-size:8.8px;color:#fde047;font-weight:800;">{"FUSION EXPECT" if r["has_dd"] else "LAB EXPECT"}</div>'
         f'<div class="expect-badge">{disp_exp}%</div>'
-        f'<div style="font-size:9.5px;color:#94a3b8;">テク強度 {r["tech_win"]}pt</div>'
+        f'<div style="font-size:9.5px;color:#94a3b8;">テク強度 <span class="prob-badge">{r["tech_win"]}pt</span></div>'
         f'</div></div>'
         f'<div class="card-expect-bar-bg"><div class="card-expect-bar-fill" style="width:{exp_w}%;background:linear-gradient(90deg,#0284c7,#10b981,#fde047);"></div></div>'
         f'<div class="card-mtf-strip">'
@@ -696,19 +996,33 @@ def render_crypto_card(r: dict, usdjpy: float, rank: int = None, kp: str = "card
         f'<span>対BTC30m:<b style="color:{"#34d399" if r["rs_30m"]>=0 else "#fb7185"};">{r["rs_30m"]:+.2f}%</b></span>'
         f'<span>RSI:<b>{r["rsi"]}%</b></span>'
         f'</div>'
+        f'{svg_block}'
         f'<div class="card-action-grid">'
         f'<div class="card-action-cell"><div class="card-action-lbl">① 押し目買い目安</div><div class="card-action-val" style="color:#38bdf8;">{r["vwap_usdt"]}</div></div>'
         f'<div class="card-action-cell"><div class="card-action-lbl">② 最終利確 TP</div><div class="card-action-val" style="color:#10b981;">{r["tp_usdt"]} ({r["tp_pct"]:+.1f}%)</div></div>'
         f'<div class="card-action-cell"><div class="card-action-lbl">③ 厳格逆指値 SL</div><div class="card-action-val" style="color:#ef4444;">{r["sl_usdt"]} ({r["sl_pct"]:+.1f}%)</div></div>'
         f'<div class="card-action-cell"><div class="card-action-lbl">④ 推奨数量 (円換算)</div><div class="card-action-val" style="color:#f8fafc;">{fmt_qty(r["qty"])} {sym}</div></div>'
         f'</div>'
+        f'<div class="card-rr-track-wrap">'
+        f'<div style="display:flex;justify-content:space-between;align-items:center;color:#94a3b8;">'
+        f'<span style="color:#fca5a5;">SL {r["sl_usdt"]}</span>'
+        f'<span style="color:#38bdf8;">現在 {r["price_usdt"]}</span>'
+        f'<span style="color:#fde047;">+1R {fmt_usdt(half_v)}</span>'
+        f'<span style="color:#6ee7b7;">TP {r["tp_usdt"]}</span></div>'
+        f'<div class="card-rr-bar">'
+        f'<span class="card-rr-pin" style="left:{pos_sl}%;background:#ef4444;"></span>'
+        f'<span class="card-rr-pin" style="left:{pos_cv}%;background:#38bdf8;width:4px;"></span>'
+        f'<span class="card-rr-pin" style="left:{pos_1r}%;background:#fde047;"></span>'
+        f'<span class="card-rr-pin" style="left:{pos_tp}%;background:#10b981;"></span>'
+        f'</div></div>'
         f'<div class="card-perf-strip">'
         f'<span>📊 14日検証: 勝率 <b style="color:#fde047;">{wf["actual_win_rate"]}%</b> ({wf["win_count"]}勝{wf["lose_count"]}敗)</span>'
         f'<span>PF <b style="color:#38bdf8;">{wf["profit_factor"]}</b> ｜ SQN <b style="color:#c084fc;">{wf["sqn"]}</b> ｜ 累計 <b style="color:{tot_p_col};">{tot_p_jpy:+,.0f}円</b></span>'
         f'</div>'
-        f'<details class="quant-detail-drawer"><summary>📂 3階層MTF・円換算OCO・全指標を展開</summary>'
+        f'<details class="quant-detail-drawer"><summary>📂 3階層MTF・先物FR/OI・円換算OCO全指標を展開</summary>'
         f'<div style="font-size:11px;color:#cbd5e1;margin-top:6px;line-height:1.6;">'
         f'<b>■ 週足大局:</b> POC={r["poc_1wk_str"]} / 年率成長={r["cagr_wk"]:+.1f}% ｜ <b>■ 日足中期:</b> {html.escape(r["ma_align"])} / {html.escape(r["vp_struct"])}<br>'
+        f'<b>■ 先物需給(FR/OI):</b> {html.escape(deriv.get("edge_label", "標準"))}<br>'
         f'<b>■ 日本円換算ターゲット:</b> 現在 {r["price_jpy"]} → TP {r["tp_jpy"]} / SL {r["sl_jpy"]}（投資額目安 ¥{r["pos_jpy"]:,.0f}）<br>'
         f'<b>■ 需給ミクロ指標:</b> CLV資金フローZ=<b>{r["ofi_z"]}</b> / 効率性ER=<b>{r["eff_pct"]}%</b> / 上ヒゲ圧力=<b>{r["upper_wick"]}%</b>'
         f'</div></details></div>',
@@ -769,44 +1083,78 @@ def render_crypto_card(r: dict, usdjpy: float, rank: int = None, kp: str = "card
             st.toast(f"✅ {sym}/USDT をトレード日誌に記録しました")
 
     if is_focused:
-        half_px = r["raw_close"] + (r["raw_close"] - r["raw_sl"])
         st.markdown(
-            f'<div class="order-ticket-box">'
-            f'<div style="font-size:12.5px;font-weight:900;color:#38bdf8;">📱 現物取引所即発注用・OCOオーダーチケット（{r["style_name"]}）</div>'
-            f'<div class="order-ticket-grid">'
-            f'<div class="order-ticket-cell"><div style="font-size:9.5px;color:#94a3b8;">① 購入数量</div><div style="font-size:12px;font-weight:900;color:#6ee7b7;">{fmt_qty(r["qty"])} {sym} (¥{r["pos_jpy"]:,.0f})</div></div>'
-            f'<div class="order-ticket-cell"><div style="font-size:9.5px;color:#94a3b8;">② 推奨押し目目安</div><div style="font-size:12px;font-weight:800;color:#f8fafc;">{r["vwap_usdt"]}</div></div>'
-            f'<div class="order-ticket-cell"><div style="font-size:9.5px;color:#fde047;">③ +1.0R 半分利確</div><div style="font-size:12px;font-weight:800;color:#fde047;">{fmt_usdt(half_px)}</div></div>'
-            f'<div class="order-ticket-cell"><div style="font-size:9.5px;color:#10b981;">④ 最終利確 TP</div><div style="font-size:12px;font-weight:900;color:#10b981;">{r["tp_usdt"]}</div></div>'
-            f'<div class="order-ticket-cell"><div style="font-size:9.5px;color:#ef4444;">⑤ 必須・逆指値 SL</div><div style="font-size:12px;font-weight:900;color:#ef4444;">{r["sl_usdt"]}</div></div>'
-            f'</div></div>',
+            f'<div class="consensus-banner"><div style="font-weight:800;color:#fde047;font-size:13px;margin-bottom:6px;">'
+            f'🏛️ 最終結論 ＆ プロ推奨 現物買い(SPOT LONG)アクションプラン（{r["style_name"]}専科）</div>'
+            f'{build_crypto_verdict_html(r, usdjpy)}</div>',
             unsafe_allow_html=True
         )
-        turns, eng_st = generate_crypto_council(r)
-        sync_lab_to_shared(sym, r, council_turns=turns, persist=True)
-        bubbles = "".join([
-            f'<div class="{"chat-bubble-agree" if t.get("tone")=="agree" else ("chat-bubble-doubt" if t.get("tone")=="doubt" else "chat-bubble-ai")}">'
-            f'<div style="font-weight:700;color:#38bdf8;font-size:11px;">{html.escape(t.get("speaker",""))} <span style="color:#94a3b8;font-size:10px;">[{html.escape(t.get("role_label",""))}]</span></div>'
-            f'<div>{html.escape(t.get("text",""))}</div></div>'
-            for t in turns
-        ])
+        ck = f"council_{sym}_{r['style_name']}"
+        if ck not in st.session_state["council_threads"]:
+            with st.spinner("🔵 5名のクオンツ監査官がリアルタイム合議を生成中..."):
+                turns, eng_st = generate_crypto_council(r, "", hist=[])
+                st.session_state["council_threads"][ck] = [{"round": f"🔥 クオンツ監査合議 【{sym}/USDT】{r['name']} ｜ {r['style_name']}"}] + turns
+                st.session_state["council_meta"][ck] = eng_st
+                sync_lab_to_shared(sym, r, council_turns=turns, persist=True)
+
+        turns_now = st.session_state["council_threads"][ck]
+        eng_st_now = st.session_state["council_meta"].get(ck, "")
+        pill_style = "" if "Gemini AI生成" in eng_st_now else ' style="background:rgba(245,158,11,0.14);border-color:rgba(245,158,11,0.45);color:#fde047;"'
         st.markdown(
-            f'<div class="ai-council-box"><div style="font-size:10.5px;color:#6ee7b7;font-weight:800;margin-bottom:6px;">{html.escape(eng_st)}</div>'
-            f'<div class="council-scroll-window">{bubbles}</div></div>',
+            f'<div class="ai-council-box"><div class="ai-engine-status-pill"{pill_style}>{html.escape(eng_st_now)}</div>'
+            f'<div class="council-scroll-window">{"".join(_fmt_turn(t) for t in turns_now)}</div></div>',
             unsafe_allow_html=True
         )
 
+        with st.form(f"form_cq_{sym}", clear_on_submit=True):
+            qc1, qc2 = st.columns([3.2, 1])
+            uq_in = qc1.text_input("質問・発言", placeholder=f"『{sym}』への質問・押し目相談・BTC連動リスク確認", label_visibility="collapsed")
+            if qc2.form_submit_button("💬 質問投下", use_container_width=True) and uq_in.strip():
+                ut = uq_in.strip()
+                cur_t = list(st.session_state["council_threads"][ck])
+                st.session_state["council_threads"][ck].append({"is_user": True, "text": ut})
+                with st.spinner("🔵 5名の監査官が追加合議を生成中..."):
+                    new_turns, new_eng = generate_crypto_council(r, uq=ut, hist=cur_t)
+                st.session_state["council_threads"][ck].extend(new_turns)
+                st.session_state["council_meta"][ck] = new_eng
+                st.rerun()
+
 # =========================================================================
-# 5. セッション初期化 ＆ サイドバー
+# 6. 公式説明書ページ（クリプト用語＆アルゴリズム辞典）
 # =========================================================================
+def render_crypto_manual_page():
+    st.markdown('<div class="glass-header" style="border-left:4px solid #38bdf8;"><div style="font-size:18px;font-weight:800;color:#f8fafc;">📖 YAMASHISHI CRYPTO LAB 公式説明書・用語辞典</div><div style="font-size:11.5px;color:#94a3b8;margin-top:4px;">暗号資産ターミナルの独自指標・執行グレード・清算マグネット・Funding Rate・二壁FPTの意味と実戦の使い方を解説します。</div></div>', unsafe_allow_html=True)
+    if st.button("⬅️ メイン画面に戻る", key="cman_back_top", use_container_width=True, type="primary"):
+        st.session_state["navigation_page"] = "TOP"
+        st.rerun()
+
+    q_kw = st.text_input("🔍 用語検索 (例: Grade, VWAP, Funding, 清算, クジラ, FPT, 2段階)", placeholder="キーワードで絞り込み...").strip().lower()
+    sections = [
+        ("🟢 Grade-A / B / C 執行品質グレード", "5つの定量条件（UTC当日VWAP＆日足MA25上・効率性ER・CLV資金フロー・出来高RVOL・上ヒゲ拒絶圧力）の合格数で判定します。Grade-A（5/5）が最も押し目買いが機能しやすい状態です。"),
+        ("🧲 清算マグネット帯（Liquidation Magnet Zone）", "直近24時間のスイング高値・安値から、先物レバレッジ50倍勢（約2%幅）の強制ロスカット注文が溜まっている価格帯を自動計算します。下側の清算帯は下ヒゲ狩り後の絶好の現物押し目候補になります。"),
+        ("📊 Funding Rate（資金調達率）＆ OI（未決済建玉）", "無期限先物のロング/ショート偏りを示す指標です。FRがマイナス圏（-0.015%以下）で価格が上昇している時は『ショート踏み上げ燃料』が溜まっており現物買いの強い追い風になります。逆に+0.05%超はロング過熱の急落警戒サインです。"),
+        ("🐋 リアル約定CVD ＆ クジラ約定フラッシュ", "OKX/Bybitの公開WebSocketから成行買い・成行売りの実約定差（CVD）をリアルタイム加算します。1回で$50,000以上（BTC/ETHは$200,000以上）の大口約定を検知するとチャート上部にフラッシュ通知します。"),
+        ("🛒 現物2段階DCA押し目買い ＆ +1.0R半分利確", "ボラティリティの高い暗号資産で高値掴みを防ぐため、1回目（VWAP付近50%）＋2回目（清算狩り帯付近50%）の分割買いと、+1.0R到達時の50%利確＋建値ロックを推奨しています。"),
+    ]
+    for title_s, desc_s in sections:
+        if not q_kw or q_kw in title_s.lower() or q_kw in desc_s.lower():
+            st.markdown(f'<div class="manual-card"><div style="font-size:13.5px;font-weight:800;color:#38bdf8;margin-bottom:4px;">{html.escape(title_s)}</div><div style="font-size:12px;color:#e2e8f0;line-height:1.68;">{html.escape(desc_s)}</div></div>', unsafe_allow_html=True)
+
+# =========================================================================
+# 7. セッション初期化 ＆ フローティングMENU・スリム固定トップナビJS
+# =========================================================================
+user_prefs = load_user_prefs(cu_active)
 for k, v in {
     "navigation_page": "TOP",
     "watchlist": load_watchlist(cu_active),
     "focused_crypto_item": None,
     "active_category": "🏆 総合TOP5",
     "scroll_top_trig": 0,
+    "force_close_sidebar_trig": 0,
     "dd_target_symbol": "BTC",
     "dd_target_style": "デイトレード",
+    "council_threads": {},
+    "council_meta": {},
 }.items():
     if k not in st.session_state:
         st.session_state[k] = v
@@ -818,37 +1166,69 @@ if st.session_state.get("navigation_page") != "DEEP_DIVE":
             st.session_state["navigation_page"] = "TOP"
             st.session_state["focused_crypto_item"] = None
             st.session_state["active_category"] = "🏆 総合TOP5"
+            st.session_state["scroll_top_trig"] = int(time.time() * 1000)
+            st.session_state["force_close_sidebar_trig"] = int(time.time() * 1000)
             st.rerun()
+
+is_overlay = st.session_state.get("navigation_page") in ("ADMIN", "MANUAL", "DEEP_DIVE")
+fc_trig = int(st.session_state.get("force_close_sidebar_trig", 0))
+fc_js = "window.parent.sessionStorage.setItem('yamashishi_crypto_sb','closed');closeCustomSidebar();" if is_overlay else (f"if(window.parent._lastCryptoFc!=={fc_trig}){{window.parent._lastCryptoFc={fc_trig};window.parent.sessionStorage.setItem('yamashishi_crypto_sb','closed');closeCustomSidebar();}}" if fc_trig > 0 else "")
+
+components.html(f"""<script>(function(){{const doc=window.parent.document;if(doc.hidden)return;function closeCustomSidebar(){{try{{const sb=doc.querySelector('section[data-testid="stSidebar"]'),o=doc.getElementById('yamashishi-sidebar-backdrop');if(sb){{sb.setAttribute('aria-expanded','false');sb.style.setProperty('transform','translateX(-120%)','important');sb.style.setProperty('pointer-events','none','important');}}if(o){{o.style.setProperty('display','none','important');}}window.parent.sessionStorage.setItem('yamashishi_crypto_sb','closed');}}catch(e){{}}}}function openCustomSidebar(){{try{{const sb=doc.querySelector('section[data-testid="stSidebar"]'),o=doc.getElementById('yamashishi-sidebar-backdrop');if(sb){{sb.setAttribute('aria-expanded','true');sb.style.setProperty('transform','translateX(0)','important');sb.style.setProperty('pointer-events','auto','important');}}if(o){{o.style.setProperty('display','block','important');}}window.parent.sessionStorage.setItem('yamashishi_crypto_sb','open');}}catch(e){{}}}}window.parent._yamashishiCloseSidebar=closeCustomSidebar;window.parent._yamashishiOpenSidebar=openCustomSidebar;function setup(){{try{{if(!doc.getElementById('yamashishi-crypto-sb-style')){{const s=doc.createElement('style');s.id='yamashishi-crypto-sb-style';s.textContent=`#yamashishi-floating-sidebar-btn{{position:fixed!important;top:8px!important;left:10px!important;z-index:2147483647!important;display:flex!important;align-items:center!important;justify-content:center!important;gap:4px!important;height:28px!important;padding:0 10px 0 8px!important;background:rgba(11,15,25,0.92)!important;border:1.5px solid rgba(56,189,248,0.55)!important;border-radius:8px!important;cursor:pointer!important;box-shadow:0 4px 14px rgba(0,0,0,0.65)!important;color:#7dd3fc!important;}}#yamashishi-floating-sidebar-btn span{{font-family:'JetBrains Mono',monospace!important;font-size:11px!important;font-weight:800!important;}}#yamashishi-sidebar-backdrop{{position:fixed!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;background:rgba(0,0,0,0.45)!important;backdrop-filter:blur(2px)!important;z-index:999990!important;display:none;}}`;doc.head.appendChild(s);}}let o=doc.getElementById('yamashishi-sidebar-backdrop');if(!o){{o=doc.createElement('div');o.id='yamashishi-sidebar-backdrop';doc.body.appendChild(o);}}o.onclick=function(){{closeCustomSidebar();}};let b=doc.getElementById('yamashishi-floating-sidebar-btn');if(!b){{b=doc.createElement('div');b.id='yamashishi-floating-sidebar-btn';b.innerHTML='<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg><span>MENU</span>';doc.body.appendChild(b);}}b.onclick=function(e){{e.stopPropagation();const sb=doc.querySelector('section[data-testid="stSidebar"]');const isOpen=sb&&(sb.getAttribute('aria-expanded')==='true'||window.parent.sessionStorage.getItem('yamashishi_crypto_sb')==='open');if(isOpen)closeCustomSidebar();else openCustomSidebar();}};{fc_js}if(window.parent.sessionStorage.getItem('yamashishi_crypto_sb')==='open')openCustomSidebar();else closeCustomSidebar();const m=doc.querySelector('.top-nav-marker');if(m){{let bx=m.closest('[data-testid="stVerticalBlockBorderWrapper"]')||m.closest('[data-testid="stVerticalBlock"]');if(bx&&bx.querySelector('button'))bx.classList.add('fixed-top-nav-bar');}}}}catch(e){{}}}}setup();}})();</script>""", height=0)
 
 with st.sidebar:
     adm_c_sb = ADMIN_EMAIL.strip().lower()
     is_admin_u = bool(adm_c_sb and cu_active == adm_c_sb)
-    st.markdown(f'<div style="background:rgba(15,23,42,0.8);border:1px solid rgba(56,189,248,0.25);border-radius:8px;padding:8px 10px;margin-bottom:10px;"><div style="font-size:10px;color:#38bdf8;font-weight:800;">{"👑 MASTER ADMIN" if is_admin_u else "⚛️ CRYPTO MEMBER"}</div><div style="font-size:11.5px;color:#f8fafc;">{html.escape(cu_active)}</div></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="sidebar-section-card"><div class="sidebar-header-badge">{"👑 MASTER ADMIN" if is_admin_u else "⚛️ CRYPTO MEMBER ACTIVE"}</div><div style="font-size:12px;color:#f8fafc;font-weight:700;">会員: {html.escape(cu_active)}</div></div>', unsafe_allow_html=True)
+
+    if st.button("🔑 この端末環境をワンタップ登録", use_container_width=True):
+        register_device_token(cu_active, st.query_params.get("t", ""))
+        st.success("✅ 端末環境ハッシュ＆HMACトークンを登録しました")
+
+    if st.button("📖 公式説明書・クリプト用語辞典を開く", use_container_width=True, type="primary"):
+        st.session_state["navigation_page"] = "MANUAL"
+        st.session_state["force_close_sidebar_trig"] = int(time.time() * 1000)
+        st.rerun()
 
     if is_admin_u:
-        if st.button("🖥️ 統合管理センターを開く", use_container_width=True):
+        if st.button("🖥️ 統合管理コントロールセンター起動", use_container_width=True):
             st.session_state["navigation_page"] = "ADMIN"
+            st.session_state["force_close_sidebar_trig"] = int(time.time() * 1000)
             st.rerun()
 
-    style_list = [
-        "⚡ デイトレード (UTC日足切替・セッション完結)",
-        "🚀 スキャルピング (5分足モメンタム回転)",
-        "📈 スイングトレード (数日〜2週間トレンド)",
-        "💎 バイ＆ホールド (週足・日足分割ホールド)",
-    ]
-    investment_style = st.selectbox("トレードスタイル", style_list, index=0)
-    ac_b = set()
-    if st.checkbox("⚛️ 量子ボラティリティ＆効率性ER", value=True):
-        ac_b.add("core_vol")
-    if st.checkbox("🏛️ 機関CLV資金フロー＆対BTC RS", value=True):
-        ac_b.add("core_inst")
-    if st.checkbox("🔥 出来高スパイク＆24hモメンタム", value=True):
-        ac_b.add("core_mom")
-    if not ac_b:
-        ac_b = {"core_vol", "core_inst", "core_mom"}
+    with st.expander("🎯 投資スタイル ＆ 3大コア・エンジン", expanded=True):
+        style_list = [
+            "⚡ デイトレード (UTC日足切替・セッション完結)",
+            "🚀 スキャルピング (5分足モメンタム回転)",
+            "📈 スイングトレード (数日〜2週間トレンド)",
+            "💎 バイ＆ホールド (週足・日足分割ホールド)",
+        ]
+        saved_st = user_prefs.get("investment_style", style_list[0])
+        idx_st = style_list.index(saved_st) if saved_st in style_list else 0
+        investment_style = st.selectbox("トレードスタイル", style_list, index=idx_st)
+        saved_b = set(user_prefs.get("active_boosts", ["core_vol", "core_inst", "core_mom"]))
+        ac_b = set()
+        if st.checkbox("⚛️ 量子ボラティリティ＆効率性ER", value=("core_vol" in saved_b)):
+            ac_b.add("core_vol")
+        if st.checkbox("🏛️ 機関CLV資金フロー＆対BTC RS", value=("core_inst" in saved_b)):
+            ac_b.add("core_inst")
+        if st.checkbox("🔥 出来高スパイク＆24hモメンタム", value=("core_mom" in saved_b)):
+            ac_b.add("core_mom")
+        if not ac_b:
+            ac_b = {"core_vol", "core_inst", "core_mom"}
 
-    total_capital_jpy = st.number_input("総投資資金 (円)", min_value=10000, max_value=1000000000, value=1000000, step=50000)
-    risk_tolerance_pct = st.slider("1トレード許容リスク (%)", 0.5, 5.0, 2.0, 0.5)
+    with st.expander("💰 資金管理＆選抜フィルタ", expanded=False):
+        total_capital_jpy = st.number_input("総投資資金 (円)", min_value=10000, max_value=1000000000, value=int(user_prefs.get("total_capital_jpy", 1000000)), step=50000)
+        risk_tolerance_pct = st.slider("1トレード許容リスク (%)", 0.5, 5.0, float(user_prefs.get("risk_tolerance_pct", 2.0)), 0.5)
+        survival_cut_pct = st.slider("選抜合格率 (%)", 40, 100, int(user_prefs.get("survival_cut_pct", 80)), 5)
+
+    save_user_prefs(cu_active, {
+        "investment_style": investment_style,
+        "active_boosts": sorted(list(ac_b)),
+        "total_capital_jpy": int(total_capital_jpy),
+        "risk_tolerance_pct": float(risk_tolerance_pct),
+        "survival_cut_pct": int(survival_cut_pct)
+    })
 
     if st.button("🚪 ログアウト", use_container_width=True):
         st.session_state["authenticated_user"] = None
@@ -856,9 +1236,13 @@ with st.sidebar:
         st.rerun()
 
 # =========================================================================
-# 6. ルーティング分岐（DEEP DIVE / ADMIN / TOP）
+# 8. ルーティング分岐（MANUAL / DEEP DIVE / ADMIN / TOP）
 # =========================================================================
 nav_page = st.session_state.get("navigation_page", "TOP")
+
+if nav_page == "MANUAL":
+    render_crypto_manual_page()
+    st.stop()
 
 if nav_page == "DEEP_DIVE":
     deep_dive_crypto.render_crypto_deep_dive_page(
@@ -868,18 +1252,31 @@ if nav_page == "DEEP_DIVE":
     st.stop()
 
 if nav_page == "ADMIN" and ADMIN_EMAIL and cu_active == ADMIN_EMAIL.strip().lower():
-    st.markdown("### 👑 CRYPTO LAB 統合管理センター")
+    st.markdown("### 👑 YAMASHISHI CRYPTO LAB 統合管理センター")
     if st.button("⬅️ メイン画面に戻る", use_container_width=True, type="primary"):
         st.session_state["navigation_page"] = "TOP"
         st.rerun()
-    t_gem, t_mem, t_err = st.tabs(["🔑 Gemini API設定", "👥 会員管理", "⚠️ エラーログ"])
+    t_gem, t_mem, t_err = st.tabs(["🔑 Gemini API設定・接続テスト", "👥 会員情報管理", "⚠️ システムエラーログ"])
     with t_gem:
         gcfg = load_gemini_cfg()
-        ink = sanitize_api_key(st.text_input("Gemini API Key", value=gcfg.get("api_key", ""), type="password"))
-        inm = st.selectbox("デフォルトモデル", GEMINI_MODELS, index=0)
-        if st.button("💾 暗号化保存", type="primary", use_container_width=True):
+        show_k = st.checkbox("👁️ APIキーを平文表示して確認", value=False)
+        ink = sanitize_api_key(st.text_input("🔑 Google Gemini API Key (AQ.〜 または AIza〜)", value=gcfg.get("api_key", ""), type="default" if show_k else "password"))
+        cur_m = gcfg.get("model", "gemini-3-flash-preview")
+        inm = st.selectbox("🧠 デフォルト Gemini モデル選択", GEMINI_MODELS, index=GEMINI_MODELS.index(cur_m) if cur_m in GEMINI_MODELS else 0, format_func=lambda m: GEMINI_MODEL_DISPLAY_NAMES.get(m, m))
+        gc1, gc2 = st.columns(2)
+        if gc1.button("💾 暗号化保存", type="primary", use_container_width=True):
             save_llm_encrypted(inm, ink)
-            st.success("✅ 保存しました。")
+            st.session_state["council_threads"] = {}
+            st.success("✅ Gemini API設定を暗号化保存しました。")
+        if gc2.button("⚡ Gemini API 接続テスト実行", use_container_width=True):
+            with st.spinner("接続テスト実行中..."):
+                ok, msg = test_single_llm_api(inm, ink)
+                if ok:
+                    save_llm_encrypted(inm, ink)
+                    st.session_state["council_threads"] = {}
+                    st.success(f"✅ {msg}")
+                else:
+                    st.error(f"❌ 接続テスト失敗:\n{msg}")
     with t_mem:
         db_m = load_mem()
         for em, u in list(db_m.items()):
@@ -897,25 +1294,37 @@ if nav_page == "ADMIN" and ADMIN_EMAIL and cu_active == ADMIN_EMAIL.strip().lowe
                 st.rerun()
             st.json(errs[:20])
         else:
-            st.success("エラーログはありません。")
+            st.success("🎉 エラーログはありません。")
     st.stop()
 
 # =========================================================================
-# 7. TOPメイン画面（CRYPTO LAB）
+# 9. TOPメイン画面（CRYPTO LAB）
 # =========================================================================
 usdjpy, usdjpy_diff = fetch_usdjpy_rate()
 fng = fetch_fear_and_greed()
 all_news = fetch_crypto_news_feed("")
 sess_info = get_crypto_session_regime()
 
-with st.spinner("⚛️ 全暗号資産スキャン・3階層MTF・リークフリー検証を実行中..."):
-    all_crypto = scan_crypto_universe(
+with st.spinner("⚛️ 全暗号資産スキャン・3階層MTF・先物需給(FR/OI)・リークフリー検証を実行中..."):
+    all_crypto_raw = scan_crypto_universe(
         investment_style, usdjpy, float(total_capital_jpy), float(risk_tolerance_pct), tuple(sorted(list(ac_b)))
     )
 
-btc_it = next((x for x in all_crypto if x["symbol"] == "BTC"), None)
-eth_it = next((x for x in all_crypto if x["symbol"] == "ETH"), None)
-sol_it = next((x for x in all_crypto if x["symbol"] == "SOL"), None)
+cut_n = max(5, int(round(len(all_crypto_raw) * (survival_cut_pct / 100.0))))
+all_crypto = all_crypto_raw[:cut_n]
+
+btc_it = next((x for x in all_crypto_raw if x["symbol"] == "BTC"), None)
+eth_it = next((x for x in all_crypto_raw if x["symbol"] == "ETH"), None)
+sol_it = next((x for x in all_crypto_raw if x["symbol"] == "SOL"), None)
+
+# 魔改造：アルトシーズン判定（ETH/BTC・SOL/BTC相対強度）
+alt_season_badge = ""
+if btc_it and eth_it and sol_it:
+    alt_rel = round(((eth_it["diff"] + sol_it["diff"]) * 0.5) - btc_it["diff"], 2)
+    if alt_rel >= 1.2:
+        alt_season_badge = f'<div class="lab-ribbon-chip" style="border-color:#10b981;color:#6ee7b7;font-weight:800;">🚀 アルト資金循環 ({alt_rel:+.2f}%)</div>'
+    elif alt_rel <= -1.2:
+        alt_season_badge = f'<div class="lab-ribbon-chip" style="border-color:#f59e0b;color:#fde047;font-weight:800;">👑 BTC一強集中 ({alt_rel:+.2f}%)</div>'
 
 def _chip(lbl: str, val_s: str, chg_v: float) -> str:
     c = "#10b981" if chg_v >= 0 else "#ef4444"
@@ -925,6 +1334,7 @@ ribbon_html = (
     (_chip("BTC", btc_it["price_usdt"], btc_it["diff"]) if btc_it else "")
     + (_chip("ETH", eth_it["price_usdt"], eth_it["diff"]) if eth_it else "")
     + (_chip("SOL", sol_it["price_usdt"], sol_it["diff"]) if sol_it else "")
+    + alt_season_badge
     + _chip("USD/JPY", f"¥{usdjpy:.2f}", usdjpy_diff)
     + f'<div class="lab-ribbon-chip"><span style="color:#94a3b8;">F&G</span><b style="color:#fde047;">{fng["value"]} ({html.escape(fng["label"])})</b></div>'
 )
@@ -948,20 +1358,18 @@ if all_news:
         st.session_state["active_category"] = "🚨 クリプト速報ニュース"
         st.rerun()
 
-# フォーカスモード
 foc_item = st.session_state.get("focused_crypto_item")
 if foc_item:
-    latest_match = next((x for x in all_crypto if x["symbol"] == foc_item["symbol"]), foc_item)
+    latest_match = next((x for x in all_crypto_raw if x["symbol"] == foc_item["symbol"]), foc_item)
     st.markdown("### 🔵 暗号資産 詳細・5名監査官合議フォーカス")
     render_crypto_card(latest_match, usdjpy, kp="foc", is_focused=True)
     st.stop()
 
-# ティッカー検索バー
 sc1, sc2 = st.columns([3.8, 1.0])
-in_q = sc1.text_input("ティッカー検索", placeholder="ティッカー入力 (例: BTC / SOL / SUI / PEPE / TAO)", label_visibility="collapsed")
+in_q = sc1.text_input("ティッカー検索", placeholder="ティッカー入力 (例: BTC / SOL / PEPE / SUI / TAO)", label_visibility="collapsed")
 if sc2.button("🔍 診断", use_container_width=True) and in_q.strip():
     q_sym = normalize_symbol(in_q)
-    found = next((x for x in all_crypto if x["symbol"] == q_sym), None)
+    found = next((x for x in all_crypto_raw if x["symbol"] == q_sym), None)
     if not found:
         with st.spinner(f"📡 {q_sym}/USDT の3階層MTFデータを解析中..."):
             btc_5m_tmp = fetch_crypto_5m_cached("BTC", 350)
@@ -972,10 +1380,9 @@ if sc2.button("🔍 診断", use_container_width=True) and in_q.strip():
     else:
         st.warning(f"⚠️ `{q_sym}` の取引所データが見つかりませんでした。")
 
-# 5大セクター資金ローテーション・リボン
 sec_pills = []
 for g in CRYPTO_GENRES:
-    g_items = [x for x in all_crypto if x["genre"] == g]
+    g_items = [x for x in all_crypto_raw if x["genre"] == g]
     if g_items:
         avg_rs = round(float(np.mean([x["rs_30m"] for x in g_items])), 2)
         col_s = "#6ee7b7" if avg_rs >= 0 else "#fca5a5"
@@ -1019,6 +1426,15 @@ elif sel_cat == "🚨 クリプト速報ニュース":
         )
 elif sel_cat == "📋 監視シート":
     wl = st.session_state["watchlist"]
+    if len(wl) >= 2:
+        items_w = list(wl.values())
+        g_cnts = {}
+        for it in items_w:
+            g_cnts[it.get("genre", "")] = g_cnts.get(it.get("genre", ""), 0) + 1
+        top_g, top_n = max(g_cnts.items(), key=lambda x: x[1])
+        sec_pct = round(top_n / len(items_w) * 100.0, 1)
+        if sec_pct >= 60.0:
+            st.markdown(f'<div class="rank-card" style="border-left-color:#ef4444;"><div style="font-size:12.5px;font-weight:800;color:#fca5a5;">🛡️ AEGIS ポートフォリオ集中リスク警告：{html.escape(top_g)} に {sec_pct}% 偏重しています。Major基軸や別セクターへ分散を推奨します。</div></div>', unsafe_allow_html=True)
     if st.button("⚡ 総合TOP3を監視シートへ一括登録", use_container_width=True):
         for it in all_crypto[:3]:
             wl[it["symbol"]] = it
@@ -1027,7 +1443,7 @@ elif sel_cat == "📋 監視シート":
     if not wl:
         st.info("監視中の暗号資産はまだありません。各カードの『⭐ 監視』から追加できます。")
     for sym_k, item_v in list(wl.items()):
-        latest_v = next((x for x in all_crypto if x["symbol"] == sym_k), item_v)
+        latest_v = next((x for x in all_crypto_raw if x["symbol"] == sym_k), item_v)
         render_crypto_card(latest_v, usdjpy, kp=f"wl_{sym_k}")
 elif sel_cat == "📓 トレード日誌＆AI監査":
     j_entries = load_trade_journal(cu_active)
@@ -1050,9 +1466,9 @@ elif sel_cat == "📓 トレード日誌＆AI監査":
             )
             if st_j == "OPEN":
                 ja, jb, jc = st.columns([2.2, 1.3, 1.0])
-                ex_px = ja.number_input("決済価格(USDT)", min_value=0.000001, value=ep_j, format="%.4f", key=f"cj_ex_{jid}", label_visibility="collapsed")
+                ex_px = ja.number_input("決済価格(USDT)", min_value=1e-9, value=ep_j, format="%.6f", key=f"cj_ex_{jid}", label_visibility="collapsed")
                 if jb.button("💰 決済確定＆監査", key=f"cj_cls_{jid}", use_container_width=True, type="primary"):
-                    rate = (ex_px - ep_j) / max(ep_j, 1e-8)
+                    rate = (ex_px - ep_j) / max(ep_j, 1e-12)
                     pnl_j = round(ep_j * qty_j * usdjpy * rate, 0)
                     je["exit_usdt"] = ex_px
                     je["status"] = "CLOSED"
