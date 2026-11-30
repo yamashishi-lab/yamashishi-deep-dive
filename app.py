@@ -16,6 +16,7 @@ from core_crypto import (
     inject_force_scroll_top_js,
     fetch_crypto_5m_cached, fetch_crypto_15m_cached, fetch_crypto_1d_cached, fetch_crypto_1wk_cached,
     fetch_exchange_spot_tickers, fetch_crypto_news_feed,
+    fetch_crypto_ipo_announcements, fetch_recent_crypto_listings,
     load_symbol_intel, sync_lab_to_shared,
     db_get, db_set, record_system_error, get_system_error_logs, clear_system_error_logs,
     load_gemini_cfg, save_llm_encrypted, call_real_llm_api, test_single_llm_api,
@@ -1685,17 +1686,266 @@ def render_crypto_card(r: dict, usdjpy: float, rank: int = None, kp: str = "card
 
 
 # =========================================================================
+# 5.5 新規上場 / IEO（クリプトIPO）専用ビュー描画（100%公式実データ）
+# =========================================================================
+def render_crypto_ipo_section(
+    style: str,
+    usdjpy: float,
+    total_cap_jpy: float,
+    risk_pct: float,
+    active_boosts: set,
+    all_news: list,
+    btc_regime: dict,
+):
+    st.markdown(
+        '<div class="manual-card" style="border-left-color:#a855f7;margin-bottom:8px;">'
+        '<div style="font-size:13.5px;font-weight:800;color:#e9d5ff;">🆕 暗号資産IPO（新規取引所上場・IEO・Launchpool）実測ターミナル</div>'
+        '<div style="font-size:11px;color:#cbd5e1;margin-top:3px;line-height:1.55;">'
+        'OKX公式銘柄マスタ（<code>listTime</code>）およびBybit公式新規上場アナウンスAPIから、推測値・モック一切なしの100%実データで上場日時・初値比・ATH下落率・板厚・先物FR/OIを自動解析します。'
+        '</div></div>',
+        unsafe_allow_html=True,
+    )
+
+    ic1, ic2 = st.columns([2.2, 1.8])
+    ipo_mode = ic1.selectbox(
+        "表示切替",
+        ["📊 直近新規上場トラッカー（上場後実測）", "📢 公式上場・IEO / Launchpool速報"],
+        label_visibility="collapsed",
+        key="cdd_ipo_mode_sel",
+    )
+    days_opt = ic2.selectbox(
+        "上場経過期間",
+        [14, 30, 60, 90],
+        index=1,
+        format_func=lambda d: f"直近 {d} 日以内の新規上場",
+        label_visibility="collapsed",
+        key="cdd_ipo_days_sel",
+    )
+
+    if ipo_mode.startswith("📊"):
+        with st.spinner(f"📡 OKX公式マスタから直近{days_opt}日以内の新規上場銘柄・実板・先物需給を取得中..."):
+            listings = fetch_recent_crypto_listings(max_days=int(days_opt))
+
+        if not listings:
+            st.info(f"直近 {days_opt} 日以内の新規上場USDT銘柄は検出されませんでした。期間を「60日」または「90日」へ広げてご確認ください。")
+            return
+
+        st.markdown(
+            f'<div style="font-size:11px;color:#7dd3fc;font-weight:800;margin-bottom:4px;font-family:\'JetBrains Mono\',monospace;">'
+            f'✅ 検出件数: {len(listings)}銘柄（上場日時新しい順 ｜ OKX Spot実測）</div>',
+            unsafe_allow_html=True,
+        )
+
+        for idx_l, item in enumerate(listings, 1):
+            sym_l = item["symbol"]
+            c24 = float(item["chg_24h"])
+            c24_col = "#10b981" if c24 >= 0 else "#ef4444"
+            sl_pct = item.get("since_list_pct")
+            sl_str = f"{sl_pct:+.2f}%" if sl_pct is not None else "-"
+            sl_col = "#10b981" if (sl_pct is not None and sl_pct >= 0) else "#ef4444"
+            ath_dd = item.get("ath_dd_pct")
+            ath_str = f"{ath_dd:+.2f}%" if ath_dd is not None else "-"
+            vol_u = float(item.get("vol_usdt") or 0.0)
+            vol_jpy = vol_u * usdjpy
+
+            ob_l = item.get("orderbook") or {}
+            ob_badge = ""
+            ob_detail = "実板データ取得範囲外（上位10銘柄のみ深度取得）"
+            if ob_l.get("valid"):
+                sp_p = float(ob_l.get("spread_pct", 0.0))
+                imb_p = float(ob_l.get("imbalance_pct", 0.0))
+                sp_col = "#ef4444" if sp_p >= 0.35 else ("#fde047" if sp_p >= 0.15 else "#10b981")
+                ob_badge = f'<span class="pill-badge" style="color:{sp_col};">板SP {sp_p:.2f}%</span>'
+                ob_detail = (
+                    f"板不均衡=<b>{imb_p:+.1f}%</b> ｜ スプレッド=<b>{sp_p:.3f}%</b> ｜ "
+                    f"買壁=<b>{fmt_usdt(ob_l.get('bid_wall_px', 0))}</b> (${ob_l.get('bid_wall_usd', 0) / 1e3:,.0f}k) ｜ "
+                    f"売壁=<b>{fmt_usdt(ob_l.get('ask_wall_px', 0))}</b> (${ob_l.get('ask_wall_usd', 0) / 1e3:,.0f}k)"
+                )
+
+            drv_l = item.get("deriv") or {}
+            drv_badge = ""
+            drv_detail = "先物（SWAP/Perp）未上場または現物専売"
+            if drv_l.get("valid"):
+                fr_v = float(drv_l.get("funding_rate_pct", 0.0))
+                oi_v = float(drv_l.get("oi_usd", 0.0))
+                drv_badge = f'<span class="pill-badge" style="color:{drv_l.get("edge_color", "#38bdf8")};">先物あり FR {fr_v:+.3f}%</span>'
+                drv_detail = f"先物建玉(OI)=<b>${oi_v:,.0f}</b> ｜ FR=<b>{fr_v:+.4f}%</b> ｜ {html.escape(drv_l.get('edge_label', ''))}"
+
+            tv_url = f"https://www.tradingview.com/chart/?symbol=OKX%3A{urllib.parse.quote(sym_l)}USDT"
+            okx_url = f"https://www.okx.com/trade-spot/{urllib.parse.quote(sym_l.lower())}-usdt"
+
+            st.markdown(
+                f'<div class="rank-card" style="border-left-color:{item["phase_col"]};">'
+                f'<div class="card-top-meta">'
+                f'<div>'
+                f'<span class="pill-badge" style="background:#a855f7;color:#fff;border:none;font-weight:900;">NEW #{idx_l}</span>'
+                f'<span class="pill-badge" style="color:#fde047;font-weight:800;">{html.escape(item["age_badge"])}</span>'
+                f'<span class="pill-badge" style="color:{item["phase_col"]};font-weight:800;">{html.escape(item["phase_lbl"])}</span>'
+                f'{ob_badge}{drv_badge}'
+                f'</div>'
+                f'<span style="font-size:9.8px;color:#94a3b8;font-family:\'JetBrains Mono\',monospace;">上場: {html.escape(item["list_jst"])} JST</span>'
+                f'</div>'
+                f'<div class="card-hero-row">'
+                f'<div style="min-width:0;flex:1;">'
+                f'<div style="font-size:15.5px;font-weight:800;color:#f8fafc;">{sym_l}/USDT <span style="font-size:10.5px;color:#94a3b8;font-weight:600;">(OKX Spot 新規上場)</span></div>'
+                f'<div style="font-size:11.2px;color:#e2e8f0;margin-top:3px;font-family:\'JetBrains Mono\',monospace;">現在値: <b>{fmt_usdt(item["curr_px"])}</b> <span style="color:#fde047;">({fmt_jpy(item["curr_px"], usdjpy)})</span> (<span style="color:{c24_col};font-weight:800;">{c24:+.2f}% / 24h</span>)</div>'
+                f'</div>'
+                f'<div class="card-kpi-right">'
+                f'<div style="font-size:8.5px;color:#94a3b8;font-weight:700;">初日始値比</div>'
+                f'<div style="font-size:14.5px;font-weight:900;color:{sl_col};">{sl_str}</div>'
+                f'<div style="font-size:9px;color:#94a3b8;">ATH比 <b style="color:#fca5a5;">{ath_str}</b></div>'
+                f'</div>'
+                f'</div>'
+                f'<div class="card-action-grid">'
+                f'<div class="card-action-cell"><div class="card-action-lbl">① 上場初日始値</div><div class="card-action-val" style="color:#cbd5e1;">{fmt_usdt(item["init_open"])}</div></div>'
+                f'<div class="card-action-cell"><div class="card-action-lbl">② 上場来高値(ATH)</div><div class="card-action-val" style="color:#fde047;">{fmt_usdt(item["ath_px"])}</div></div>'
+                f'<div class="card-action-cell"><div class="card-action-lbl">③ 上場来安値(ATL)</div><div class="card-action-val" style="color:#38bdf8;">{fmt_usdt(item["atl_px"])}</div></div>'
+                f'<div class="card-action-cell"><div class="card-action-lbl">④ 24h売買代金</div><div class="card-action-val" style="color:#10b981;">${vol_u / 1e6:,.2f}M<br><span style="font-size:8.5px;color:#94a3b8;">(¥{vol_jpy / 1e8:,.2f}億)</span></div></div>'
+                f'</div>'
+                f'<details class="quant-detail-drawer"><summary>📂 実板スプレッド・壁・先物需給・公式チャートリンクを展開</summary>'
+                f'<div style="font-size:11px;color:#cbd5e1;margin-top:6px;line-height:1.62;">'
+                f'<b>■ 実板オーダーブック:</b> {ob_detail}<br>'
+                f'<b>■ 先物デリバティブ:</b> {drv_detail}<br>'
+                f'<div class="ext-link-row">'
+                f'<a class="ext-link-pill" href="{tv_url}" target="_blank">📈 TradingView</a>'
+                f'<a class="ext-link-pill" href="{okx_url}" target="_blank">⚡ OKX 現物板</a>'
+                f'</div></div></details>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
+            st.markdown('<div class="card-action-dock-marker"></div>', unsafe_allow_html=True)
+            ib1, ib2, ib3, ib4 = st.columns(4)
+            with ib1:
+                if st.button("📊 ガイド・合議", key=f"btn_ipo_foc_{sym_l}", use_container_width=True, type="primary"):
+                    with st.spinner(f"📡 {sym_l}/USDT を精密解析中..."):
+                        btc_5m_tmp = fetch_crypto_5m_cached("BTC", 900)
+                        full_it = analyze_crypto_symbol(
+                            sym_l, style, usdjpy, btc_5m_tmp,
+                            total_cap_jpy, risk_pct, active_boosts, all_news,
+                            btc_regime=btc_regime, with_orderbook=True,
+                        )
+                    if full_it:
+                        st.session_state["focused_crypto_item"] = full_it
+                        st.session_state["scroll_top_trig"] = int(time.time() * 1000)
+                        st.rerun()
+                    else:
+                        st.warning(f"⚠️ {sym_l} は上場直後のため解析に必要なローソク足本数がまだ不足しています。DEEP DIVEをお試しください。")
+            with ib2:
+                if st.button("🔥 DEEP DIVE", key=f"btn_ipo_dd_{sym_l}", use_container_width=True):
+                    st.session_state["dd_target_symbol"] = sym_l
+                    st.session_state["dd_target_style"] = get_style_spec(style)["pfx"]
+                    st.session_state["navigation_page"] = "DEEP_DIVE"
+                    st.session_state["scroll_top_trig"] = int(time.time() * 1000)
+                    st.rerun()
+            with ib3:
+                wl = st.session_state["watchlist"]
+                w_lbl = "✅ 監視中" if sym_l in wl else "⭐ 監視"
+                if st.button(w_lbl, key=f"btn_ipo_wl_{sym_l}", use_container_width=True):
+                    if sym_l in wl:
+                        del wl[sym_l]
+                    else:
+                        btc_5m_tmp = fetch_crypto_5m_cached("BTC", 900)
+                        full_it = analyze_crypto_symbol(
+                            sym_l, style, usdjpy, btc_5m_tmp,
+                            total_cap_jpy, risk_pct, active_boosts, all_news,
+                            btc_regime=btc_regime, with_orderbook=False,
+                        )
+                        if full_it:
+                            wl[sym_l] = full_it
+                    save_watchlist(cu_active, wl)
+                    st.rerun()
+            with ib4:
+                if st.button("📓 日誌", key=f"btn_ipo_jrn_{sym_l}", use_container_width=True):
+                    c_px = float(item["curr_px"])
+                    sl_est = round_crypto_px(c_px * 0.92)
+                    tp_est = round_crypto_px(c_px * 1.16)
+                    q_est = max(0.0001, (total_cap_jpy * (risk_pct / 100.0)) / max((c_px - sl_est) * usdjpy, 1.0))
+                    jl = load_trade_journal(cu_active)
+                    jl.insert(0, {
+                        "id": hashlib.md5(f"{sym_l}_{time.time_ns()}".encode()).hexdigest()[:10],
+                        "created_at": now_jst().strftime("%Y-%m-%d %H:%M"),
+                        "symbol": sym_l,
+                        "name": f"{sym_l} (New Listing)",
+                        "style": get_style_spec(style)["pfx"],
+                        "entry_usdt": c_px,
+                        "tp_usdt": tp_est,
+                        "sl_usdt": sl_est,
+                        "qty": q_est,
+                        "usdjpy": usdjpy,
+                        "status": "OPEN",
+                        "exit_usdt": None,
+                        "pnl_jpy": 0.0,
+                        "pnl_pct": 0.0,
+                        "ai_feedback": "",
+                    })
+                    save_trade_journal(cu_active, jl)
+                    st.toast(f"✅ 新規上場 {sym_l}/USDT をトレード日誌に記録しました")
+    else:
+        with st.spinner("📡 Bybit公式 新規上場・IEO・Launchpoolアナウンスを取得中..."):
+            anns = fetch_crypto_ipo_announcements()
+
+        if not anns:
+            st.info("現在取得できる公式新規上場アナウンスはありません。")
+            return
+
+        for idx_a, ann in enumerate(anns):
+            tk = ann.get("ticker", "")
+            tags_html = "".join(f'<span class="pill-badge">{html.escape(t)}</span>' for t in ann.get("tags", []))
+            st.markdown(
+                f'<div class="rank-card" style="border-left-color:{ann["color"]};">'
+                f'<div class="card-top-meta">'
+                f'<div>'
+                f'<span class="pill-badge" style="color:{ann["color"]};font-weight:900;">{html.escape(ann["category"])}</span>'
+                f'<span class="pill-badge">{html.escape(ann["age_label"])}</span>'
+                f'{tags_html}'
+                f'</div>'
+                f'<span style="font-size:9.8px;color:#94a3b8;font-family:\'JetBrains Mono\',monospace;">{html.escape(ann["pub_jst"])}</span>'
+                f'</div>'
+                f'<div style="font-size:14px;font-weight:800;margin-top:3px;">'
+                f'<a href="{html.escape(ann["url"])}" target="_blank" style="color:#f8fafc;text-decoration:none;">{html.escape(ann["title"])} ↗</a>'
+                f'</div>'
+                f'<div style="font-size:11px;color:#94a3b8;margin-top:4px;line-height:1.5;">{html.escape(ann["desc"])}</div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+            if tk:
+                ac1, ac2 = st.columns(2)
+                if ac1.button(f"🔍 {tk} を詳細診断", key=f"btn_ann_diag_{idx_a}_{tk}", use_container_width=True):
+                    with st.spinner(f"📡 {tk}/USDT を解析中..."):
+                        btc_5m_tmp = fetch_crypto_5m_cached("BTC", 900)
+                        found = analyze_crypto_symbol(
+                            tk, style, usdjpy, btc_5m_tmp,
+                            total_cap_jpy, risk_pct, active_boosts, all_news,
+                            btc_regime=btc_regime, with_orderbook=True,
+                        )
+                    if found:
+                        st.session_state["focused_crypto_item"] = found
+                        st.session_state["scroll_top_trig"] = int(time.time() * 1000)
+                        st.rerun()
+                    else:
+                        st.info(f"ℹ️ `{tk}` は上場前（Pre-Market / IEO募集段階）のため現物チャートの取引開始後に解析できます。")
+                if ac2.button(f"🔥 {tk} DEEP DIVE", key=f"btn_ann_dd_{idx_a}_{tk}", use_container_width=True):
+                    st.session_state["dd_target_symbol"] = tk
+                    st.session_state["dd_target_style"] = get_style_spec(style)["pfx"]
+                    st.session_state["navigation_page"] = "DEEP_DIVE"
+                    st.session_state["scroll_top_trig"] = int(time.time() * 1000)
+                    st.rerun()
+
+
+# =========================================================================
 # 6. 公式説明書ページ（クリプト用語＆アルゴリズム辞典 v4.5）
 # =========================================================================
 def render_crypto_manual_page():
-    st.markdown('<div class="glass-header" style="border-left:4px solid #38bdf8;"><div style="font-size:18px;font-weight:800;color:#f8fafc;">📖 YAMASHISHI CRYPTO LAB v4.5 公式説明書・用語辞典</div><div style="font-size:11.5px;color:#94a3b8;margin-top:4px;">急騰急落リロック予測・BTCサーキットブレーカー・先物OI4象限・実板壁・非定常モンテカルロの実戦活用法を解説します。</div></div>', unsafe_allow_html=True)
+    st.markdown('<div class="glass-header" style="border-left:4px solid #38bdf8;"><div style="font-size:18px;font-weight:800;color:#f8fafc;">📖 YAMASHISHI CRYPTO LAB v4.5 公式説明書・用語辞典</div><div style="font-size:11.5px;color:#94a3b8;margin-top:4px;">急騰急落リロック予測・BTCサーキットブレーカー・先物OI4象限・実板壁・クリプトIPOの実戦活用法を解説します。</div></div>', unsafe_allow_html=True)
     if st.button("⬅️ メイン画面に戻る", key="cman_back_top", use_container_width=True, type="primary"):
         st.session_state["navigation_page"] = "TOP"
         st.session_state["scroll_top_trig"] = int(time.time() * 1000)
         st.rerun()
 
-    q_kw = st.text_input("🔍 用語検索 (例: 急騰, リロック, BTC, OI, 4象限, 板壁, Grade, VWAP, 清算)", placeholder="キーワードで絞り込み...").strip().lower()
+    q_kw = st.text_input("🔍 用語検索 (例: IPO, 新規上場, 急騰, リロック, BTC, OI, 4象限, 板壁, Grade, VWAP, 清算)", placeholder="キーワードで絞り込み...").strip().lower()
     sections = [
+        ("🆕 暗号資産IPO（新規取引所上場・IEO・Launchpool）実測トラッカー", "OKX公式銘柄マスタのlistTimeから直近新規上場銘柄を抽出し、上場初日始値からの騰落率・上場来高値(ATH)からの下落率・板スプレッド・先物FR/OIを100%実データで表示します。上場直後は初期エアドロップ・VC売りが集中するため、ATHから-45%以上の調整一巡後やVWAP定着後の押し目を狙うのが定石です。"),
         ("⚡ 急騰・急落リアルタイムリロック（Shock & Breakout Detector）", "直近15分の騰落率（Zスコア±2.2超または±1.8%超）や出来高急増（2.8倍超）を検知すると、従来の平時平均回帰モードを自動解除します。最新1分足価格を起点に指数減衰モメンタム曲線と直近清算マグネット帯への吸い寄せ（Magnet Pull）へ即座に切り替え、予測帯の幅も瞬間ボラに応じて拡張します。"),
         ("🛡️ BTCレジーム・サーキットブレーカー（RISK-ON / CAUTION / CRASH GUARD）", "暗号資産ではBTCが1時間で-1.8%超急落またはVWAPを大きく割り込むと、アルトコインの個別テクニカルが無効化され連鎖暴落します。CRASH GUARD発動時は全アルトのグレードを強制的にGrade-C（買い待機）へ引き下げ、推奨ロットを自動半減して資産を守ります。"),
         ("📊 先物需給4象限（価格変化 × 未決済建玉OI変化 × FR年率）", "価格とOI（未決済建玉）の組み合わせから資金の質を判定します。『価格↑×OI↑』は新規ロング流入の本物トレンド、『価格↑×OI↓』はショートカバー主体のため飛びつき警戒、『価格↓×OI↑』は新規ショート蓄積で底打ち反発時の特大スクイーズ燃料になります。"),
@@ -1990,6 +2240,7 @@ if sec_pills:
 
 cats = [
     "🏆 総合TOP5",
+    "🆕 新規上場 / IEO",
     "🔥 出来高＆モメンタムTOP10",
     "🏦 CLV資金フロー＆対BTC強気TOP10",
     "🚨 クリプト速報ニュース",
@@ -2011,6 +2262,11 @@ if sel_cat != prev_cat:
 if sel_cat == "🏆 総合TOP5":
     for idx, r in enumerate(all_crypto[:5], 1):
         render_crypto_card(r, usdjpy, rank=idx, kp="top5", btc_regime=btc_regime)
+elif sel_cat == "🆕 新規上場 / IEO":
+    render_crypto_ipo_section(
+        investment_style, usdjpy, float(total_capital_jpy), float(risk_tolerance_pct),
+        ac_b, all_news, btc_regime
+    )
 elif sel_cat == "🔥 出来高＆モメンタムTOP10":
     for idx, r in enumerate(sorted(all_crypto, key=lambda x: x["rvol"] * 10 + x["diff"], reverse=True)[:10], 1):
         render_crypto_card(r, usdjpy, rank=idx, kp="mom", btc_regime=btc_regime)
