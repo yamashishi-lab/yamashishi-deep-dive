@@ -1013,8 +1013,8 @@ def _format_deriv_edge(fr_val: float, next_fr: float, oi_usd: float, oi_coins: f
 
 @st.cache_data(ttl=60)
 def fetch_all_derivatives_bulk() -> dict:
-    """1リクエストで全銘柄のFR・OI・ベーシスを一括取得（スキャン高速化の要）"""
-    bulk = {}
+    """1リクエストで全銘柄のFR・OI・ベーシスを一括取得し、OIスナップショット差分から4h変化率も自動算出"""
+    raw_items = {}
     # 1. Bybit Linear Tickers（1回の通信で全銘柄のFR・OI・Mark/Index価格を一括取得可能）
     try:
         b_data = _http_get_json("https://api.bybit.com/v5/market/tickers?category=linear", timeout=4.5)
@@ -1029,7 +1029,14 @@ def fetch_all_derivatives_bulk() -> dict:
             mark_p = float(r.get("markPrice") or 0.0)
             idx_p = float(r.get("indexPrice") or 0.0)
             basis = ((mark_p - idx_p) / idx_p * 100.0) if idx_p > 0 and mark_p > 0 else 0.0
-            bulk[sym] = _format_deriv_edge(fr_v, fr_v, oi_u, oi_c, "Bybit Linear Bulk", basis_pct=basis)
+            raw_items[sym] = {
+                "fr": fr_v,
+                "next_fr": fr_v,
+                "oi_usd": oi_u,
+                "oi_coins": oi_c,
+                "source": "Bybit Linear Bulk",
+                "basis": basis,
+            }
     except Exception:
         pass
 
@@ -1043,13 +1050,76 @@ def fetch_all_derivatives_bulk() -> dict:
             sym = inst.replace("-USDT-SWAP", "")
             oi_u = float(r.get("oiUsd") or 0.0)
             oi_c = float(r.get("oiCcy") or 0.0)
-            if sym not in bulk:
-                bulk[sym] = _format_deriv_edge(0.0, 0.0, oi_u, oi_c, "OKX SWAP Bulk")
-            elif bulk[sym]["oi_usd"] <= 0 and oi_u > 0:
-                bulk[sym]["oi_usd"] = round(oi_u, 0)
-                bulk[sym]["oi_coins"] = round(oi_c, 2)
+            if sym not in raw_items:
+                raw_items[sym] = {
+                    "fr": 0.0,
+                    "next_fr": 0.0,
+                    "oi_usd": oi_u,
+                    "oi_coins": oi_c,
+                    "source": "OKX SWAP Bulk",
+                    "basis": 0.0,
+                }
+            elif raw_items[sym]["oi_usd"] <= 0 and oi_u > 0:
+                raw_items[sym]["oi_usd"] = oi_u
+                raw_items[sym]["oi_coins"] = oi_c
     except Exception:
         pass
+
+    # 3. OIスナップショット保存＆1〜4時間前比較によるリアルOI変化率算出
+    now_ts = int(time.time())
+    oi_chg_map = {}
+    try:
+        snaps = db_get("crypto_oi_snapshots_v1", [])
+        if not isinstance(snaps, list):
+            snaps = []
+        # 直近48時間以内のスナップショットのみ保持
+        snaps = [
+            sp for sp in snaps
+            if isinstance(sp, dict) and (now_ts - int(sp.get("ts", 0))) <= 172800 and isinstance(sp.get("oi"), dict)
+        ]
+
+        cur_oi_map = {
+            s: round(float(v["oi_usd"]), 0)
+            for s, v in raw_items.items()
+            if float(v.get("oi_usd", 0.0)) > 0
+        }
+
+        # 30分（1800秒）以上間隔が空いた場合のみ新規スナップショットを追記（最大96件）
+        if cur_oi_map and (not snaps or (now_ts - int(snaps[-1].get("ts", 0))) >= 1800):
+            snaps.append({"ts": now_ts, "oi": cur_oi_map})
+            if len(snaps) > 96:
+                snaps = snaps[-96:]
+            db_set("crypto_oi_snapshots_v1", snaps)
+
+        # 1時間(3600秒)〜4時間(14400秒)前に最も近いスナップショットを選択（理想は4時間前=14400秒）
+        ref_snap = None
+        cands_1_4h = [
+            sp for sp in snaps
+            if 3600 <= (now_ts - int(sp.get("ts", 0))) <= 16200
+        ]
+        if cands_1_4h:
+            ref_snap = min(cands_1_4h, key=lambda sp: abs((now_ts - int(sp.get("ts", 0))) - 14400))
+
+        if ref_snap and isinstance(ref_snap.get("oi"), dict):
+            ref_oi_dict = ref_snap["oi"]
+            for s, cur_u in cur_oi_map.items():
+                prev_u = float(ref_oi_dict.get(s) or 0.0)
+                if prev_u > 0:
+                    oi_chg_map[s] = round(((cur_u - prev_u) / prev_u) * 100.0, 2)
+    except Exception:
+        pass
+
+    bulk = {}
+    for sym, info in raw_items.items():
+        bulk[sym] = _format_deriv_edge(
+            info["fr"],
+            info["next_fr"],
+            info["oi_usd"],
+            info["oi_coins"],
+            info["source"],
+            basis_pct=info["basis"],
+            oi_chg_4h=oi_chg_map.get(sym, 0.0),
+        )
     return bulk
 
 
@@ -1329,7 +1399,7 @@ def fetch_crypto_ohlcv(sym: str, interval: str = "5m", limit: int = 300) -> pd.D
 
 @st.cache_data(ttl=15)
 def fetch_crypto_5m_cached(sym: str, limit: int = 300) -> pd.DataFrame:
-    return fetch_crypto_ohlcv(sym, "5m", min(int(limit), 300))
+    return fetch_crypto_ohlcv(sym, "5m", min(int(limit), 900))
 
 
 @st.cache_data(ttl=10)
@@ -1396,7 +1466,7 @@ def fetch_exchange_spot_tickers() -> list:
     return out
 
 
-@st.cache_data(ttl=45)
+@st.cache_data(ttl=180)
 def fetch_crypto_news_feed(query_sym: str = "") -> list:
     urls = []
     if query_sym:
