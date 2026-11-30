@@ -1582,7 +1582,7 @@ def sync_dd_to_shared(sym: str, dd_result: dict, persist: bool = True) -> dict:
 
 
 # =========================================================================
-# 7. 暗号資産IPO（公式新規上場・IEO/Launchpoolアナウンス ＆ 新規上場トラッカー）
+# 7. 暗号資産IPO（公式新規上場・IEO/Launchpoolアナウンス ＆ 上場前・新規上場トラッカー）
 # =========================================================================
 def _extract_ticker_from_title(title: str) -> str:
     """公式アナウンスタイトルの括弧内ティッカー（例: (XYZ)）を安全抽出"""
@@ -1668,39 +1668,88 @@ def fetch_crypto_ipo_announcements() -> list:
 
 @st.cache_data(ttl=180)
 def fetch_recent_crypto_listings(max_days: int = 90) -> list:
-    """OKX公式銘柄マスタ(listTime)から直近新規上場銘柄を抽出し、実OHLCV・実板・先物FR/OIで精密監査"""
+    """OKX公式マスタ(preopen上場前 + live上場済) ＆ Bybit Pre-Market(PreLaunch)から100%実データで取得"""
     stable_exclude = {"USDC", "USDT", "DAI", "FDUSD", "TUSD", "USDE", "EURC", "PYUSD", "USTC", "BUSD", "USDG", "RLUSD"}
     now_ms = int(time.time() * 1000)
     cutoff_ms = now_ms - int(max_days) * 86_400_000
 
-    raw_listed = []
+    merged_candidates = {}
+
+    # 1. OKX Spot銘柄マスタ（preopen: 上場前カウントダウン / live: 直近新規上場）
     try:
         inst_data = _http_get_json("https://www.okx.com/api/v5/public/instruments?instType=SPOT", timeout=5.0)
         for r in (inst_data.get("data") or []):
             if str(r.get("quoteCcy", "")).upper() != "USDT":
                 continue
-            if str(r.get("state", "")).lower() != "live":
+            st_str = str(r.get("state", "")).lower().strip()
+            if st_str not in ("live", "preopen"):
                 continue
             sym = str(r.get("baseCcy", "")).upper().strip()
             if not sym or sym in stable_exclude or len(sym) > 12:
                 continue
             lt_raw = str(r.get("listTime") or "").strip()
-            if not lt_raw.isdigit():
-                continue
-            lt_ms = int(lt_raw)
-            if lt_ms < cutoff_ms:
-                continue
-            raw_listed.append({"symbol": sym, "list_ms": lt_ms})
+            lt_ms = int(lt_raw) if lt_raw.isdigit() else 0
+
+            if st_str == "preopen":
+                if lt_ms > 0 and lt_ms < now_ms - 86_400_000:
+                    continue
+                merged_candidates[sym] = {
+                    "symbol": sym,
+                    "list_ms": lt_ms,
+                    "is_pre_listing": True,
+                    "exchanges": ["OKX Pre-Open"],
+                }
+            else:
+                if lt_ms <= 0 or lt_ms < cutoff_ms:
+                    continue
+                merged_candidates[sym] = {
+                    "symbol": sym,
+                    "list_ms": lt_ms,
+                    "is_pre_listing": bool(lt_ms > now_ms),
+                    "exchanges": ["OKX Spot"],
+                }
     except Exception:
+        pass
+
+    # 2. Bybit Linear PreLaunch（上場前 Pre-Market 先行取引銘柄）
+    bybit_pre_symbols = set()
+    try:
+        by_inst = _http_get_json("https://api.bybit.com/v5/market/instruments-info?category=linear&status=PreLaunch", timeout=4.5)
+        for r in ((by_inst.get("result") or {}).get("list") or []):
+            if str(r.get("quoteCoin", "")).upper() != "USDT":
+                continue
+            sym = str(r.get("baseCoin", "")).upper().strip()
+            if not sym or sym in stable_exclude or len(sym) > 12:
+                continue
+            bybit_pre_symbols.add(sym)
+            lt_raw = str(r.get("launchTime") or "").strip()
+            lt_ms = int(lt_raw) if lt_raw.isdigit() else 0
+            if sym in merged_candidates:
+                if "Bybit Pre-Market" not in merged_candidates[sym]["exchanges"]:
+                    merged_candidates[sym]["exchanges"].append("Bybit Pre-Market")
+                if merged_candidates[sym]["list_ms"] <= 0 and lt_ms > 0:
+                    merged_candidates[sym]["list_ms"] = lt_ms
+            else:
+                merged_candidates[sym] = {
+                    "symbol": sym,
+                    "list_ms": lt_ms,
+                    "is_pre_listing": True,
+                    "exchanges": ["Bybit Pre-Market"],
+                }
+    except Exception:
+        pass
+
+    if not merged_candidates:
         return []
 
-    if not raw_listed:
-        return []
+    pre_list = [v for v in merged_candidates.values() if v["is_pre_listing"]]
+    live_list = [v for v in merged_candidates.values() if not v["is_pre_listing"]]
 
-    raw_listed.sort(key=lambda x: x["list_ms"], reverse=True)
-    raw_listed = raw_listed[:18]
+    pre_list.sort(key=lambda x: (0 if x["list_ms"] > 0 else 1, x["list_ms"]))
+    live_list.sort(key=lambda x: x["list_ms"], reverse=True)
+    target_list = (pre_list + live_list)[:22]
 
-    # OKX全Spot Ticker一括取得（出来高フィルタなし版で新規上場銘柄の現在値・24h出来高を確実に補完）
+    # OKX Spot Ticker一括取得
     spot_map = {}
     try:
         tk_data = _http_get_json("https://www.okx.com/api/v5/market/tickers?instType=SPOT", timeout=4.5)
@@ -1717,11 +1766,78 @@ def fetch_recent_crypto_listings(max_days: int = 90) -> list:
     except Exception:
         pass
 
+    # Bybit Linear Ticker一括取得（Pre-Market先行価格・出来高用）
+    bybit_linear_map = {}
+    if bybit_pre_symbols:
+        try:
+            bt_data = _http_get_json("https://api.bybit.com/v5/market/tickers?category=linear", timeout=4.5)
+            for r in ((bt_data.get("result") or {}).get("list") or []):
+                inst = str(r.get("symbol", ""))
+                if not inst.endswith("USDT"):
+                    continue
+                s = inst[:-4]
+                if s in bybit_pre_symbols:
+                    last_p = float(r.get("lastPrice") or 0.0)
+                    chg_24 = float(r.get("price24hPcnt") or 0.0) * 100.0
+                    vol_u = float(r.get("turnover24h") or 0.0)
+                    bybit_linear_map[s] = {"last": last_p, "chg_24h": round(chg_24, 2), "vol_usdt": vol_u}
+        except Exception:
+            pass
+
     bulk_deriv = fetch_all_derivatives_bulk()
+
+    def _format_countdown(lt_ms: int) -> tuple:
+        if lt_ms <= 0:
+            return "日時調整中 (TBA)", "⏳ 上場前プレオープン中"
+        dt_jst = datetime.fromtimestamp(lt_ms / 1000.0, tz=JST)
+        jst_str = dt_jst.strftime("%Y-%m-%d %H:%M")
+        rem_sec = int((lt_ms - now_ms) // 1000)
+        if rem_sec <= 0:
+            return jst_str, "🔥 まもなく取引開始"
+        rem_d = rem_sec // 86400
+        rem_h = (rem_sec % 86400) // 3600
+        rem_m = (rem_sec % 3600) // 60
+        if rem_d >= 1:
+            return jst_str, f"⏳ 上場まであと{rem_d}日{rem_h}時間"
+        if rem_h >= 1:
+            return jst_str, f"⏳ 上場まであと{rem_h}時間{rem_m}分"
+        return jst_str, f"🔥 まもなく上場（あと{max(1, rem_m)}分）"
 
     def _enrich_one(entry: dict, idx: int) -> dict:
         sym = entry["symbol"]
         lt_ms = entry["list_ms"]
+        is_pre = bool(entry["is_pre_listing"])
+        ex_label = " + ".join(entry["exchanges"])
+
+        if is_pre:
+            list_jst_str, age_badge = _format_countdown(lt_ms)
+            pm = bybit_linear_map.get(sym, {})
+            pm_px = float(pm.get("last") or 0.0)
+            pm_chg = float(pm.get("chg_24h") or 0.0)
+            pm_vol = float(pm.get("vol_usdt") or 0.0)
+            return {
+                "symbol": sym,
+                "is_pre_listing": True,
+                "exchanges_label": ex_label,
+                "list_ms": lt_ms,
+                "list_jst": list_jst_str,
+                "days_since": -1,
+                "age_badge": age_badge,
+                "curr_px": round_crypto_px(pm_px) if pm_px > 0 else 0.0,
+                "premarket_px": round_crypto_px(pm_px) if pm_px > 0 else 0.0,
+                "chg_24h": pm_chg,
+                "vol_usdt": pm_vol,
+                "init_open": 0.0,
+                "ath_px": 0.0,
+                "atl_px": 0.0,
+                "since_list_pct": None,
+                "ath_dd_pct": None,
+                "orderbook": {"valid": False},
+                "deriv": bulk_deriv.get(sym) or {"valid": False},
+                "phase_lbl": "⏳ 上場前カウントダウン（現物板オープン待機）" if pm_px <= 0 else "⚡ 上場前 Pre-Market 先行取引中",
+                "phase_col": "#f59e0b",
+            }
+
         dt_list_jst = datetime.fromtimestamp(lt_ms / 1000.0, tz=JST)
         days_since = max(0, int((now_ms - lt_ms) // 86_400_000))
         hours_since = max(1, int((now_ms - lt_ms) // 3_600_000))
@@ -1751,7 +1867,6 @@ def fetch_recent_crypto_listings(max_days: int = 90) -> list:
         ob = fetch_orderbook_depth(sym, 40) if idx < 10 else {"valid": False}
         drv = bulk_deriv.get(sym) or {"valid": False}
 
-        # 新規上場フェーズ自動診断（実データ基準）
         if days_since <= 3:
             phase_lbl, phase_col = "🔥 上場初動期 (価格発見・乱高下警戒)", "#f59e0b"
         elif ath_dd_pct is not None and ath_dd_pct <= -45.0:
@@ -1763,11 +1878,14 @@ def fetch_recent_crypto_listings(max_days: int = 90) -> list:
 
         return {
             "symbol": sym,
+            "is_pre_listing": False,
+            "exchanges_label": ex_label,
             "list_ms": lt_ms,
             "list_jst": dt_list_jst.strftime("%Y-%m-%d %H:%M"),
             "days_since": days_since,
             "age_badge": f"上場{hours_since}時間" if days_since < 1 else f"上場{days_since}日目",
             "curr_px": round_crypto_px(curr_px),
+            "premarket_px": 0.0,
             "chg_24h": chg_24h,
             "vol_usdt": vol_usdt,
             "init_open": round_crypto_px(init_open) if init_open > 0 else 0.0,
@@ -1781,16 +1899,20 @@ def fetch_recent_crypto_listings(max_days: int = 90) -> list:
             "phase_col": phase_col,
         }
 
-    out = []
+    enriched_pre, enriched_live = [], []
     with ThreadPoolExecutor(max_workers=6) as ex:
-        futs = [ex.submit(_enrich_one, entry, i) for i, entry in enumerate(raw_listed)]
-        for f in futs:
+        futs = [(entry["is_pre_listing"], ex.submit(_enrich_one, entry, i)) for i, entry in enumerate(target_list)]
+        for is_pre_flag, f in futs:
             try:
                 res = f.result()
                 if res:
-                    out.append(res)
+                    if is_pre_flag:
+                        enriched_pre.append(res)
+                    else:
+                        enriched_live.append(res)
             except Exception:
                 continue
 
-    out.sort(key=lambda x: x["list_ms"], reverse=True)
-    return out
+    enriched_pre.sort(key=lambda x: (0 if x["list_ms"] > 0 else 1, x["list_ms"]))
+    enriched_live.sort(key=lambda x: x["list_ms"], reverse=True)
+    return enriched_pre + enriched_live
