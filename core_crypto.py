@@ -5,6 +5,7 @@ import pandas as pd
 import numpy as np
 import unicodedata, hashlib, hmac, json, os, re, ssl, time, threading, sqlite3, traceback, secrets, math, copy
 import urllib.parse, urllib.request, urllib.error, xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
@@ -1192,7 +1193,7 @@ def fetch_crypto_derivatives_metrics(sym: str) -> dict:
 
 @st.cache_data(ttl=15)
 def fetch_orderbook_depth(sym: str, depth: int = 40) -> dict:
-    """現物板の買い壁・売り壁・±1.5%圏内板不均衡率を解析（OKX → Bybit自動フェイルオーバー）"""
+    """現物板の買い壁・売り壁・±1.5%圏内板不均衡率・スプレッドを解析（OKX → Bybit自動フェイルオーバー）"""
     s = normalize_symbol(sym)
     bids, asks, src = [], [], ""
     try:
@@ -1222,6 +1223,7 @@ def fetch_orderbook_depth(sym: str, depth: int = 40) -> dict:
     if mid <= 0:
         return {"valid": False}
 
+    spread_pct = round(max((asks[0][0] - bids[0][0]) / mid * 100.0, 0.0), 3)
     lo_band, hi_band = mid * 0.985, mid * 1.015
     bid_usd_band = sum(p * q for p, q in bids if p >= lo_band)
     ask_usd_band = sum(p * q for p, q in asks if p <= hi_band)
@@ -1235,6 +1237,7 @@ def fetch_orderbook_depth(sym: str, depth: int = 40) -> dict:
         "valid": True,
         "source": src,
         "mid_px": round_crypto_px(mid),
+        "spread_pct": spread_pct,
         "imbalance_pct": imb_pct,
         "bid_band_usd": round(bid_usd_band, 0),
         "ask_band_usd": round(ask_usd_band, 0),
@@ -1576,3 +1579,218 @@ def sync_dd_to_shared(sym: str, dd_result: dict, persist: bool = True) -> dict:
     if persist:
         db_set(_intel_key(s), cur)
     return cur
+
+
+# =========================================================================
+# 7. 暗号資産IPO（公式新規上場・IEO/Launchpoolアナウンス ＆ 新規上場トラッカー）
+# =========================================================================
+def _extract_ticker_from_title(title: str) -> str:
+    """公式アナウンスタイトルの括弧内ティッカー（例: (XYZ)）を安全抽出"""
+    exclude = {
+        "USDT", "USDC", "USD", "JPY", "EUR", "UTC", "JST", "SPOT", "PERP",
+        "APR", "APY", "VIP", "API", "FAQ", "NEW", "LIVE", "IEO", "IDO",
+        "DEX", "CEX", "ETH", "BTC", "SOL", "BNB", "OKX", "BYBIT", "APP"
+    }
+    for m in re.findall(r"[\(（]([A-Z0-9]{2,10})[\)）]", str(title or "").upper()):
+        if m not in exclude and not m.isdigit():
+            return m
+    return ""
+
+
+@st.cache_data(ttl=180)
+def fetch_crypto_ipo_announcements() -> list:
+    """Bybit公式アナウンスAPI（新規上場・IEO・Launchpool・Pre-Market）を100%実データで取得"""
+    items = []
+    seen_urls = set()
+    now_ts_ms = int(time.time() * 1000)
+
+    for locale in ("ja-JP", "en-US"):
+        try:
+            url = f"https://api.bybit.com/v5/announcements/index?locale={locale}&type=new_crypto&limit=20"
+            data = _http_get_json(url, timeout=4.5)
+            rows = ((data.get("result") or {}).get("list") or [])
+            for r in rows:
+                link = str(r.get("url") or "").strip()
+                title = str(r.get("title") or "").strip()
+                if not title or (link and link in seen_urls):
+                    continue
+                if link:
+                    seen_urls.add(link)
+                ts_ms = int(r.get("dateTimestamp") or r.get("startDateTimestamp") or 0)
+                if ts_ms > 0:
+                    dt_jst = datetime.fromtimestamp(ts_ms / 1000.0, tz=JST)
+                    pub_jst = dt_jst.strftime("%Y-%m-%d %H:%M JST")
+                    age_h = max(0.0, (now_ts_ms - ts_ms) / 3_600_000.0)
+                    if age_h < 1.0:
+                        age_lbl = f"{max(1, int(round(age_h * 60)))}分前"
+                    elif age_h < 48.0:
+                        age_lbl = f"{int(round(age_h))}時間前"
+                    else:
+                        age_lbl = f"{int(age_h // 24)}日前"
+                else:
+                    pub_jst = "-"
+                    age_h = 999.0
+                    age_lbl = "-"
+
+                tags = [str(t) for t in (r.get("tags") or []) if str(t).strip()]
+                tu = (title + " " + " ".join(tags)).upper()
+                if "LAUNCHPOOL" in tu or "LAUNCHPAD" in tu or "TOKEN SPLASH" in tu:
+                    cat_lbl, cat_col = "🚀 Launchpool / IEO", "#a855f7"
+                elif "PRE-MARKET" in tu or "プレマーケット" in title:
+                    cat_lbl, cat_col = "⏳ Pre-Market上場前", "#f59e0b"
+                elif "PERPETUAL" in tu or "無期限" in title:
+                    cat_lbl, cat_col = "⚡ 先物新規上場", "#38bdf8"
+                else:
+                    cat_lbl, cat_col = "🆕 現物新規上場", "#10b981"
+
+                items.append({
+                    "title": title,
+                    "desc": str(r.get("description") or "").strip()[:140],
+                    "url": link,
+                    "tags": tags[:4],
+                    "category": cat_lbl,
+                    "color": cat_col,
+                    "ticker": _extract_ticker_from_title(title),
+                    "pub_jst": pub_jst,
+                    "age_h": round(age_h, 2),
+                    "age_label": age_lbl,
+                    "ts_ms": ts_ms,
+                    "source": f"Bybit公式 ({locale})",
+                })
+            if len(items) >= 12:
+                break
+        except Exception:
+            continue
+
+    items.sort(key=lambda x: x["ts_ms"], reverse=True)
+    return items[:20]
+
+
+@st.cache_data(ttl=180)
+def fetch_recent_crypto_listings(max_days: int = 90) -> list:
+    """OKX公式銘柄マスタ(listTime)から直近新規上場銘柄を抽出し、実OHLCV・実板・先物FR/OIで精密監査"""
+    stable_exclude = {"USDC", "USDT", "DAI", "FDUSD", "TUSD", "USDE", "EURC", "PYUSD", "USTC", "BUSD", "USDG", "RLUSD"}
+    now_ms = int(time.time() * 1000)
+    cutoff_ms = now_ms - int(max_days) * 86_400_000
+
+    raw_listed = []
+    try:
+        inst_data = _http_get_json("https://www.okx.com/api/v5/public/instruments?instType=SPOT", timeout=5.0)
+        for r in (inst_data.get("data") or []):
+            if str(r.get("quoteCcy", "")).upper() != "USDT":
+                continue
+            if str(r.get("state", "")).lower() != "live":
+                continue
+            sym = str(r.get("baseCcy", "")).upper().strip()
+            if not sym or sym in stable_exclude or len(sym) > 12:
+                continue
+            lt_raw = str(r.get("listTime") or "").strip()
+            if not lt_raw.isdigit():
+                continue
+            lt_ms = int(lt_raw)
+            if lt_ms < cutoff_ms:
+                continue
+            raw_listed.append({"symbol": sym, "list_ms": lt_ms})
+    except Exception:
+        return []
+
+    if not raw_listed:
+        return []
+
+    raw_listed.sort(key=lambda x: x["list_ms"], reverse=True)
+    raw_listed = raw_listed[:18]
+
+    # OKX全Spot Ticker一括取得（出来高フィルタなし版で新規上場銘柄の現在値・24h出来高を確実に補完）
+    spot_map = {}
+    try:
+        tk_data = _http_get_json("https://www.okx.com/api/v5/market/tickers?instType=SPOT", timeout=4.5)
+        for r in (tk_data.get("data") or []):
+            inst = str(r.get("instId", ""))
+            if not inst.endswith("-USDT"):
+                continue
+            s = inst.replace("-USDT", "")
+            last_p = float(r.get("last") or 0.0)
+            open24 = float(r.get("open24h") or 0.0)
+            vol_u = float(r.get("volCcy24h") or 0.0)
+            chg_24 = ((last_p - open24) / open24 * 100.0) if open24 > 0 else 0.0
+            spot_map[s] = {"last": last_p, "chg_24h": round(chg_24, 2), "vol_usdt": vol_u}
+    except Exception:
+        pass
+
+    bulk_deriv = fetch_all_derivatives_bulk()
+
+    def _enrich_one(entry: dict, idx: int) -> dict:
+        sym = entry["symbol"]
+        lt_ms = entry["list_ms"]
+        dt_list_jst = datetime.fromtimestamp(lt_ms / 1000.0, tz=JST)
+        days_since = max(0, int((now_ms - lt_ms) // 86_400_000))
+        hours_since = max(1, int((now_ms - lt_ms) // 3_600_000))
+
+        sp = spot_map.get(sym, {})
+        curr_px = float(sp.get("last") or 0.0)
+        chg_24h = float(sp.get("chg_24h") or 0.0)
+        vol_usdt = float(sp.get("vol_usdt") or 0.0)
+
+        df_1d = fetch_crypto_1d_cached(sym, 95)
+        init_open, ath_px, atl_px = 0.0, 0.0, 0.0
+        since_list_pct, ath_dd_pct = None, None
+        if df_1d is not None and not df_1d.empty:
+            init_open = float(df_1d["Open"].iloc[0])
+            ath_px = float(df_1d["High"].max())
+            atl_px = float(df_1d["Low"].min())
+            if curr_px <= 0:
+                curr_px = float(df_1d["Close"].iloc[-1])
+            if init_open > 0 and curr_px > 0:
+                since_list_pct = round((curr_px - init_open) / init_open * 100.0, 2)
+            if ath_px > 0 and curr_px > 0:
+                ath_dd_pct = round((curr_px - ath_px) / ath_px * 100.0, 2)
+
+        if curr_px <= 0:
+            return None
+
+        ob = fetch_orderbook_depth(sym, 40) if idx < 10 else {"valid": False}
+        drv = bulk_deriv.get(sym) or {"valid": False}
+
+        # 新規上場フェーズ自動診断（実データ基準）
+        if days_since <= 3:
+            phase_lbl, phase_col = "🔥 上場初動期 (価格発見・乱高下警戒)", "#f59e0b"
+        elif ath_dd_pct is not None and ath_dd_pct <= -45.0:
+            phase_lbl, phase_col = "🧊 初期売り一巡・大幅調整圏", "#38bdf8"
+        elif since_list_pct is not None and since_list_pct >= 10.0:
+            phase_lbl, phase_col = "🚀 初値上抜け・強気価格発見", "#10b981"
+        else:
+            phase_lbl, phase_col = "⚖️ 上場後レンジ形成期", "#cbd5e1"
+
+        return {
+            "symbol": sym,
+            "list_ms": lt_ms,
+            "list_jst": dt_list_jst.strftime("%Y-%m-%d %H:%M"),
+            "days_since": days_since,
+            "age_badge": f"上場{hours_since}時間" if days_since < 1 else f"上場{days_since}日目",
+            "curr_px": round_crypto_px(curr_px),
+            "chg_24h": chg_24h,
+            "vol_usdt": vol_usdt,
+            "init_open": round_crypto_px(init_open) if init_open > 0 else 0.0,
+            "ath_px": round_crypto_px(ath_px) if ath_px > 0 else 0.0,
+            "atl_px": round_crypto_px(atl_px) if atl_px > 0 else 0.0,
+            "since_list_pct": since_list_pct,
+            "ath_dd_pct": ath_dd_pct,
+            "orderbook": ob,
+            "deriv": drv,
+            "phase_lbl": phase_lbl,
+            "phase_col": phase_col,
+        }
+
+    out = []
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [ex.submit(_enrich_one, entry, i) for i, entry in enumerate(raw_listed)]
+        for f in futs:
+            try:
+                res = f.result()
+                if res:
+                    out.append(res)
+            except Exception:
+                continue
+
+    out.sort(key=lambda x: x["list_ms"], reverse=True)
+    return out
