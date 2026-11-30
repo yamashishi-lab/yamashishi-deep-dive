@@ -1699,9 +1699,9 @@ def render_crypto_ipo_section(
 ):
     st.markdown(
         '<div class="manual-card" style="border-left-color:#a855f7;margin-bottom:8px;">'
-        '<div style="font-size:13.5px;font-weight:800;color:#e9d5ff;">🆕 暗号資産IPO（新規取引所上場・IEO・Launchpool）実測ターミナル</div>'
+        '<div style="font-size:13.5px;font-weight:800;color:#e9d5ff;">🆕 暗号資産IPO（上場前カウントダウン・新規上場・IEO）実測ターミナル</div>'
         '<div style="font-size:11px;color:#cbd5e1;margin-top:3px;line-height:1.55;">'
-        'OKX公式銘柄マスタ（<code>listTime</code>）およびBybit公式新規上場アナウンスAPIから、推測値・モック一切なしの100%実データで上場日時・初値比・ATH下落率・板厚・先物FR/OIを自動解析します。'
+        'OKX公式銘柄マスタ（<code>preopen</code> / <code>live</code>）およびBybit Pre-Market（<code>PreLaunch</code>）・公式新規上場アナウンスAPIから、推測値一切なしの100%実データで表示します。'
         '</div></div>',
         unsafe_allow_html=True,
     )
@@ -1709,7 +1709,7 @@ def render_crypto_ipo_section(
     ic1, ic2 = st.columns([2.2, 1.8])
     ipo_mode = ic1.selectbox(
         "表示切替",
-        ["📊 直近新規上場トラッカー（上場後実測）", "📢 公式上場・IEO / Launchpool速報"],
+        ["📊 上場前カウントダウン＆新規上場トラッカー", "📢 公式上場・IEO / Launchpool速報"],
         label_visibility="collapsed",
         key="cdd_ipo_mode_sel",
     )
@@ -1717,27 +1717,82 @@ def render_crypto_ipo_section(
         "上場経過期間",
         [14, 30, 60, 90],
         index=1,
-        format_func=lambda d: f"直近 {d} 日以内の新規上場",
+        format_func=lambda d: f"上場前 ＋ 直近 {d} 日以内",
         label_visibility="collapsed",
         key="cdd_ipo_days_sel",
     )
 
     if ipo_mode.startswith("📊"):
-        with st.spinner(f"📡 OKX公式マスタから直近{days_opt}日以内の新規上場銘柄・実板・先物需給を取得中..."):
+        with st.spinner(f"📡 上場前カウントダウン＆直近{days_opt}日以内の新規上場銘柄を取得中..."):
             listings = fetch_recent_crypto_listings(max_days=int(days_opt))
 
         if not listings:
-            st.info(f"直近 {days_opt} 日以内の新規上場USDT銘柄は検出されませんでした。期間を「60日」または「90日」へ広げてご確認ください。")
+            st.info(f"上場前および直近 {days_opt} 日以内の新規上場USDT銘柄は検出されませんでした。期間を「60日」または「90日」へ広げてご確認ください。")
             return
 
+        pre_cnt = sum(1 for x in listings if x.get("is_pre_listing"))
+        live_cnt = len(listings) - pre_cnt
         st.markdown(
             f'<div style="font-size:11px;color:#7dd3fc;font-weight:800;margin-bottom:4px;font-family:\'JetBrains Mono\',monospace;">'
-            f'✅ 検出件数: {len(listings)}銘柄（上場日時新しい順 ｜ OKX Spot実測）</div>',
+            f'✅ 検出件数: {len(listings)}銘柄（⏳ 上場前: {pre_cnt}件 / 🆕 上場済: {live_cnt}件）</div>',
             unsafe_allow_html=True,
         )
 
         for idx_l, item in enumerate(listings, 1):
             sym_l = item["symbol"]
+            is_pre = bool(item.get("is_pre_listing"))
+            ex_lbl = str(item.get("exchanges_label") or "OKX Spot")
+            tv_url = f"https://www.tradingview.com/chart/?symbol=OKX%3A{urllib.parse.quote(sym_l)}USDT"
+            okx_url = f"https://www.okx.com/trade-spot/{urllib.parse.quote(sym_l.lower())}-usdt"
+            bybit_url = f"https://www.bybit.com/trade/spot/{urllib.parse.quote(sym_l)}/USDT"
+
+            if is_pre:
+                pm_px = float(item.get("premarket_px") or 0.0)
+                pm_chg = float(item.get("chg_24h") or 0.0)
+                pm_vol = float(item.get("vol_usdt") or 0.0)
+                pm_col = "#10b981" if pm_chg >= 0 else "#ef4444"
+                px_line = (
+                    f'Pre-Market先行価格: <b>{fmt_usdt(pm_px)}</b> <span style="color:#fde047;">({fmt_jpy(pm_px, usdjpy)})</span> '
+                    f'(<span style="color:{pm_col};font-weight:800;">{pm_chg:+.2f}% / 24h</span> ｜ 出来高 ${pm_vol / 1e6:,.2f}M)'
+                    if pm_px > 0
+                    else '現物取引ステータス: <b style="color:#fde047;">上場時刻まで注文板オープン待機中（Pre-Open）</b>'
+                )
+                kpi_right = (
+                    f'<div style="font-size:8.5px;color:#fde047;font-weight:700;">PRE-MARKET</div>'
+                    f'<div style="font-size:14px;font-weight:900;color:#f8fafc;">{fmt_usdt(pm_px)}</div>'
+                    f'<div style="font-size:9px;color:#fde047;">{fmt_jpy(pm_px, usdjpy)}</div>'
+                    if pm_px > 0
+                    else '<div style="font-size:8.5px;color:#f59e0b;font-weight:800;">PRE-LISTING</div>'
+                         '<div style="font-size:13px;font-weight:900;color:#fde047;">上場前待機</div>'
+                         '<div style="font-size:8.8px;color:#94a3b8;">初値形成前</div>'
+                )
+                st.markdown(
+                    f'<div class="rank-card" style="border-left-color:#f59e0b;background:linear-gradient(180deg,#17132b 0%,#070b14 100%)!important;">'
+                    f'<div class="card-top-meta">'
+                    f'<div>'
+                    f'<span class="pill-badge" style="background:#f59e0b;color:#0f172a;border:none;font-weight:900;">PRE #{idx_l}</span>'
+                    f'<span class="pill-badge" style="background:rgba(245,158,11,0.22);border-color:#f59e0b;color:#fde047;font-weight:900;">{html.escape(item["age_badge"])}</span>'
+                    f'<span class="pill-badge" style="color:#38bdf8;font-weight:800;">{html.escape(ex_lbl)}</span>'
+                    f'</div>'
+                    f'<span style="font-size:9.8px;color:#fde047;font-family:\'JetBrains Mono\',monospace;font-weight:700;">上場予定: {html.escape(item["list_jst"])} JST</span>'
+                    f'</div>'
+                    f'<div class="card-hero-row">'
+                    f'<div style="min-width:0;flex:1;">'
+                    f'<div style="font-size:15.5px;font-weight:800;color:#f8fafc;">{sym_l}/USDT <span style="font-size:10.5px;color:#fde047;font-weight:700;">({html.escape(item["phase_lbl"])})</span></div>'
+                    f'<div style="font-size:11px;color:#e2e8f0;margin-top:4px;font-family:\'JetBrains Mono\',monospace;">{px_line}</div>'
+                    f'<div class="ext-link-row" style="margin-top:6px;">'
+                    f'<a class="ext-link-pill" href="{okx_url}" target="_blank">⚡ OKX 上場待機板</a>'
+                    f'<a class="ext-link-pill" href="{bybit_url}" target="_blank">🟡 Bybit 取引画面</a>'
+                    f'<a class="ext-link-pill" href="{tv_url}" target="_blank">📈 TradingView</a>'
+                    f'</div>'
+                    f'</div>'
+                    f'<div class="card-kpi-right">{kpi_right}</div>'
+                    f'</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+                continue
+
             c24 = float(item["chg_24h"])
             c24_col = "#10b981" if c24 >= 0 else "#ef4444"
             sl_pct = item.get("since_list_pct")
@@ -1771,9 +1826,6 @@ def render_crypto_ipo_section(
                 drv_badge = f'<span class="pill-badge" style="color:{drv_l.get("edge_color", "#38bdf8")};">先物あり FR {fr_v:+.3f}%</span>'
                 drv_detail = f"先物建玉(OI)=<b>${oi_v:,.0f}</b> ｜ FR=<b>{fr_v:+.4f}%</b> ｜ {html.escape(drv_l.get('edge_label', ''))}"
 
-            tv_url = f"https://www.tradingview.com/chart/?symbol=OKX%3A{urllib.parse.quote(sym_l)}USDT"
-            okx_url = f"https://www.okx.com/trade-spot/{urllib.parse.quote(sym_l.lower())}-usdt"
-
             st.markdown(
                 f'<div class="rank-card" style="border-left-color:{item["phase_col"]};">'
                 f'<div class="card-top-meta">'
@@ -1787,7 +1839,7 @@ def render_crypto_ipo_section(
                 f'</div>'
                 f'<div class="card-hero-row">'
                 f'<div style="min-width:0;flex:1;">'
-                f'<div style="font-size:15.5px;font-weight:800;color:#f8fafc;">{sym_l}/USDT <span style="font-size:10.5px;color:#94a3b8;font-weight:600;">(OKX Spot 新規上場)</span></div>'
+                f'<div style="font-size:15.5px;font-weight:800;color:#f8fafc;">{sym_l}/USDT <span style="font-size:10.5px;color:#94a3b8;font-weight:600;">({html.escape(ex_lbl)} 新規上場)</span></div>'
                 f'<div style="font-size:11.2px;color:#e2e8f0;margin-top:3px;font-family:\'JetBrains Mono\',monospace;">現在値: <b>{fmt_usdt(item["curr_px"])}</b> <span style="color:#fde047;">({fmt_jpy(item["curr_px"], usdjpy)})</span> (<span style="color:{c24_col};font-weight:800;">{c24:+.2f}% / 24h</span>)</div>'
                 f'</div>'
                 f'<div class="card-kpi-right">'
@@ -1943,9 +1995,9 @@ def render_crypto_manual_page():
         st.session_state["scroll_top_trig"] = int(time.time() * 1000)
         st.rerun()
 
-    q_kw = st.text_input("🔍 用語検索 (例: IPO, 新規上場, 急騰, リロック, BTC, OI, 4象限, 板壁, Grade, VWAP, 清算)", placeholder="キーワードで絞り込み...").strip().lower()
+    q_kw = st.text_input("🔍 用語検索 (例: IPO, 上場前, 新規上場, 急騰, リロック, BTC, OI, 4象限, 板壁, Grade, VWAP, 清算)", placeholder="キーワードで絞り込み...").strip().lower()
     sections = [
-        ("🆕 暗号資産IPO（新規取引所上場・IEO・Launchpool）実測トラッカー", "OKX公式銘柄マスタのlistTimeから直近新規上場銘柄を抽出し、上場初日始値からの騰落率・上場来高値(ATH)からの下落率・板スプレッド・先物FR/OIを100%実データで表示します。上場直後は初期エアドロップ・VC売りが集中するため、ATHから-45%以上の調整一巡後やVWAP定着後の押し目を狙うのが定石です。"),
+        ("🆕 暗号資産IPO（上場前カウントダウン・Pre-Market・新規上場トラッカー）", "OKX公式マスタのpreopen（上場前カウントダウン）とlive（新規上場）、およびBybit Pre-Market（PreLaunch先行取引）から100%実データで表示します。上場直後は初期エアドロップ・VC売りが集中するため、ATHから-45%以上の調整一巡後やVWAP定着後の押し目を狙うのが定石です。"),
         ("⚡ 急騰・急落リアルタイムリロック（Shock & Breakout Detector）", "直近15分の騰落率（Zスコア±2.2超または±1.8%超）や出来高急増（2.8倍超）を検知すると、従来の平時平均回帰モードを自動解除します。最新1分足価格を起点に指数減衰モメンタム曲線と直近清算マグネット帯への吸い寄せ（Magnet Pull）へ即座に切り替え、予測帯の幅も瞬間ボラに応じて拡張します。"),
         ("🛡️ BTCレジーム・サーキットブレーカー（RISK-ON / CAUTION / CRASH GUARD）", "暗号資産ではBTCが1時間で-1.8%超急落またはVWAPを大きく割り込むと、アルトコインの個別テクニカルが無効化され連鎖暴落します。CRASH GUARD発動時は全アルトのグレードを強制的にGrade-C（買い待機）へ引き下げ、推奨ロットを自動半減して資産を守ります。"),
         ("📊 先物需給4象限（価格変化 × 未決済建玉OI変化 × FR年率）", "価格とOI（未決済建玉）の組み合わせから資金の質を判定します。『価格↑×OI↑』は新規ロング流入の本物トレンド、『価格↑×OI↓』はショートカバー主体のため飛びつき警戒、『価格↓×OI↑』は新規ショート蓄積で底打ち反発時の特大スクイーズ燃料になります。"),
