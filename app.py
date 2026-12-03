@@ -14,7 +14,7 @@ from core_crypto import (
     fetch_usdjpy_rate, fetch_fear_and_greed, fetch_all_derivatives_bulk,
     fetch_crypto_derivatives_metrics, fetch_orderbook_depth, compute_key_levels,
     inject_force_scroll_top_js,
-    fetch_crypto_5m_cached, fetch_crypto_15m_cached, fetch_crypto_1d_cached, fetch_crypto_1wk_cached,
+    fetch_crypto_ohlcv, fetch_crypto_5m_cached, fetch_crypto_15m_cached, fetch_crypto_1d_cached, fetch_crypto_1wk_cached,
     fetch_exchange_spot_tickers, fetch_crypto_news_feed,
     fetch_crypto_ipo_announcements, fetch_recent_crypto_listings, fetch_crypto_ieo_news_feed,
     load_symbol_intel, sync_lab_to_shared,
@@ -41,6 +41,11 @@ db_prefetch_keys([
     "crypto_oi_snapshots_v1",
     "crypto_ai_council_cache_v1",
 ])
+
+
+@st.cache_data(ttl=300)
+def fetch_crypto_1h_cached(sym: str, limit: int = 720) -> pd.DataFrame:
+    return fetch_crypto_ohlcv(sym, "1h", limit)
 
 
 # =========================================================================
@@ -596,17 +601,19 @@ def _run_crypto_walk_forward(
     btc_5m: pd.DataFrame = None,
     btc_15m: pd.DataFrame = None,
     btc_1d: pd.DataFrame = None,
+    df_1h: pd.DataFrame = None,
+    btc_1h: pd.DataFrame = None,
 ) -> dict:
-    """暗号資産特化・リークフリー検証エンジン v5.1（期待値プラス化＆バグ完全解消版）"""
+    """リークフリー検証エンジン v5.2（日足BTC上位足同期・1時間足30日検証・バイホ刷新・対単純保有α実装）"""
     spec = get_style_spec(style)
     pfx = spec.get("pfx", "デイトレード")
     tf_label_map = {
-        "スキャルピング": "15m×600本(Maker反発/8h上限)",
-        "デイトレード": "15m×900本(48本SQ突破+遅延トレール/48h)",
+        "スキャルピング": "15m×600本(日足BTC同期+Maker反発/8h)",
+        "デイトレード": "1h×720本(30日・24hSQ突破+遅延トレール)",
         "スイングトレード": "1d×250日(20d突破+遅延トレール/45日)",
-        "バイ＆ホールド": "1d×250日(GC押目Maker+2日SMA50)",
+        "バイ＆ホールド": "1d×365日(長期突破/SMA50押目+遅延トレール)",
     }
-    wf_tf_label = tf_label_map.get(pfx, "15m×900本(48本SQ突破+遅延トレール/48h)")
+    wf_tf_label = tf_label_map.get(pfx, "1h×720本(30日・24hSQ突破+遅延トレール)")
 
     empty_res = {
         "win_count": 0, "lose_count": 0, "scratch_count": 0, "total_days": 0,
@@ -617,6 +624,7 @@ def _run_crypto_walk_forward(
         "gross_profit_jpy": 0.0, "gross_pf": 0.0,
         "avg_win_r": 0.0, "avg_loss_r": 0.0, "payoff_ratio": 0.0, "expectancy_r": 0.0,
         "regime_skips": 0, "limit_expired": 0,
+        "bh_return_pct": 0.0, "wf_return_pct": 0.0, "alpha_pct": 0.0,
         "_gp_jpy": 0.0, "_gl_jpy": 0.0,
         "history_rows": []
     }
@@ -691,8 +699,25 @@ def _run_crypto_walk_forward(
                 ok_flags[k] = bool((bc[k] > b_ema50[k]) and (ret_1h > -1.8) and (vwap_gap > -1.4))
         return {"valid": True, "ts": b_ts, "ok": ok_flags, "ret_24h": ret_24h}
 
-    def _build_btc_1d_regime(btc_df: pd.DataFrame, sma_len: int = 50) -> dict:
-        if not is_alt or btc_df is None or btc_df.empty or len(btc_df) < 30:
+    def _build_btc_1h_regime(btc_df: pd.DataFrame) -> dict:
+        if not is_alt or btc_df is None or btc_df.empty or len(btc_df) < 60:
+            return {"valid": False}
+        b_sub = btc_df.sort_index()
+        b_ts = b_sub.index.asi8
+        bc = b_sub["Close"].values.astype(float)
+        b_ema50 = pd.Series(bc).ewm(span=50, adjust=False).mean().values
+        ok_flags = np.ones(len(bc), dtype=bool)
+        ret_24h = np.zeros(len(bc))
+        for k in range(1, len(bc)):
+            ret_1h = (bc[k] - bc[k - 1]) / max(bc[k - 1], 1e-12) * 100.0
+            if k >= 24:
+                ret_24h[k] = (bc[k] - bc[k - 24]) / max(bc[k - 24], 1e-12) * 100.0
+            if k >= 50:
+                ok_flags[k] = bool((bc[k] > b_ema50[k]) and (ret_1h > -1.8))
+        return {"valid": True, "ts": b_ts, "ok": ok_flags, "ret_24h": ret_24h}
+
+    def _build_btc_1d_regime(btc_df: pd.DataFrame, sma_len: int = 50, force_all_symbols: bool = False) -> dict:
+        if (not is_alt and not force_all_symbols) or btc_df is None or btc_df.empty or len(btc_df) < 30:
             return {"valid": False}
         b_sub = btc_df.sort_index()
         b_ts = b_sub.index.asi8
@@ -707,6 +732,16 @@ def _run_crypto_walk_forward(
                 ret_14d[k] = (bc[k] - bc[k - 14]) / max(bc[k - 14], 1e-12) * 100.0
             ok_flags[k] = bool((bc[k] > sma_k) and (ret_1d > -4.0))
         return {"valid": True, "ts": b_ts, "ok": ok_flags, "ret_14d": ret_14d}
+
+    def _is_btc_daily_bull(ts_utc: pd.Timestamp, b_1d_reg: dict) -> bool:
+        """判定バーのUTC日付より1日以上前の確定済み日足BTCレジームのみを参照（当日未確定日足の未来リーク完全遮断）"""
+        if not b_1d_reg.get("valid"):
+            return True
+        cutoff_ts = (ts_utc.normalize() - pd.Timedelta(seconds=1)).value
+        pos = int(np.searchsorted(b_1d_reg["ts"], cutoff_ts, side="right")) - 1
+        if pos < 0:
+            return True
+        return bool(b_1d_reg["ok"][pos])
 
     def _lookup_btc_pos(ts_i8: int, b_reg: dict) -> int:
         if not b_reg.get("valid"):
@@ -730,9 +765,10 @@ def _run_crypto_walk_forward(
     btc_guard_skips = 0
     limit_expired = 0
     is_short_term = pfx in ("スキャルピング", "デイトレード")
+    bh_return_pct = 0.0
 
     # =====================================================================
-    # ① 🚀 スキャルピング（15m足 × 最大600本・上昇トレンド内リバウンド特化・Maker指値）
+    # ① 🚀 スキャルピング（15m足 × 600本・日足BTC上位足同期 ＋ 落ちるナイフ回避 ＋ Maker反発）
     # =====================================================================
     if pfx == "スキャルピング":
         src_df = df_15m if (df_15m is not None and not df_15m.empty and len(df_15m) >= 60) else None
@@ -768,13 +804,17 @@ def _run_crypto_walk_forward(
         bb_mid = s_cl.rolling(20).mean().values
         bb_std = s_cl.rolling(20).std(ddof=0).fillna(0.0).values
         bb_lo = bb_mid - 2.0 * bb_std
+        bb_knife = bb_mid - 3.2 * bb_std
 
         rsi_arr = np.array([_compute_rsi_at(cl, k, 14) for k in range(n_bars)])
         b_reg = _build_btc_15m_regime(btc_15m)
+        b_1d_reg = _build_btc_1d_regime(btc_1d, sma_len=50, force_all_symbols=True)
 
         expire_bars = 4
         max_hold = 32
-        idx = 208
+        idx_start = 208
+        bh_return_pct = round(((float(cl[-1]) - float(cl[idx_start])) / max(float(cl[idx_start]), 1e-12)) * 100.0, 2)
+        idx = idx_start
         while idx < n_bars - 2:
             # 1. 薄商い・ストップ狩り時間帯回避（UTC 20:00-23:59 / JST 05:00-08:59）
             if 20 <= int(h_utc[idx]) < 24:
@@ -782,10 +822,12 @@ def _run_crypto_walk_forward(
                 idx += 1
                 continue
 
-            # 2. 上位足・BTC常時レジーム環境認識フィルター
+            # 2. 確定済み日足BTCレジーム（SMA50上）＋ 銘柄上位足 ＋ BTC15m常時レジーム
+            btc_daily_ok = _is_btc_daily_bull(sub.index[idx], b_1d_reg)
             own_trend_ok = bool((cl[idx] > ema200[idx]) and (ema200[idx] >= ema200[idx - 8]))
             b_pos = _lookup_btc_pos(ts_i8[idx], b_reg)
-            btc_ok = bool(b_reg["ok"][b_pos]) if b_pos >= 0 else True
+            btc_15m_ok = bool(b_reg["ok"][b_pos]) if b_pos >= 0 else True
+            btc_ok = bool(btc_daily_ok and btc_15m_ok)
 
             if not (own_trend_ok and btc_ok):
                 regime_skips += 1
@@ -794,29 +836,35 @@ def _run_crypto_walk_forward(
                 idx += 1
                 continue
 
-            # 3. シグナル条件：上昇トレンド内での売られすぎ反発陽線
+            # 3. シグナル条件：上昇トレンド内での売られすぎ反発陽線（-3.2σ貫通の落ちるナイフは除外）
             oversold_recent = False
+            falling_knife = False
             for m in range(max(0, idx - 2), idx + 1):
+                if not np.isnan(bb_knife[m]) and lo[m] < bb_knife[m]:
+                    falling_knife = True
                 if rsi_arr[m] <= 36.0 or (not np.isnan(bb_lo[m]) and lo[m] <= bb_lo[m]):
                     oversold_recent = True
-                    break
+            if falling_knife:
+                regime_skips += 1
+                idx += 1
+                continue
             sig = bool((cl[idx] > op[idx]) and oversold_recent)
             if not sig:
                 idx += 1
                 continue
 
-            # 4. Maker指値待ち伏せ ＆ 事前RRチェック（>= 1.15）
+            # 4. Maker指値待ち伏せ ＆ 事前RRチェック（>= 1.10）
             limit_px = float(op[idx] + (cl[idx] - op[idx]) * 0.45)
             atr_14 = _compute_atr_at(hi, lo, cl, idx, 14)
             swing_lo = float(np.min(lo[max(0, idx - 4):idx + 1]))
             raw_sl_dist = max(limit_px - (swing_lo - atr_14 * 0.5), atr_14 * 1.4)
-            sl_min = limit_px * max(cost_rate * 8.0, 0.012)
+            sl_min = limit_px * max(cost_rate * 7.5, 0.010)
             sl_max = limit_px * 0.035
             est_sl_dist = float(np.clip(raw_sl_dist, sl_min, max(sl_min * 1.05, sl_max)))
 
             mid_val = float(bb_mid[idx]) if not np.isnan(bb_mid[idx]) else float(vwap_arr[idx])
             tp_target = float(max(mid_val, vwap_arr[idx]))
-            if ((tp_target - limit_px) / max(est_sl_dist, 1e-12)) < 1.15:
+            if ((tp_target - limit_px) / max(est_sl_dist, 1e-12)) < 1.10:
                 regime_skips += 1
                 idx += 1
                 continue
@@ -836,7 +884,7 @@ def _run_crypto_walk_forward(
 
             # 5. SL / 固定TP 算出（約定足 filled_k の翌足 j = filled_k + 1 から利確判定）
             sl_px = entry_px - est_sl_dist
-            tp_px = max(tp_target, entry_px + est_sl_dist * 1.15)
+            tp_px = max(tp_target, entry_px + est_sl_dist * 1.10)
             qty_t = _calc_qty_t(entry_px, est_sl_dist)
 
             end_j = min(filled_k + max_hold, n_bars - 1)
@@ -910,13 +958,13 @@ def _run_crypto_walk_forward(
             idx = end_j + 1 + cooldown
 
     # =====================================================================
-    # ② ⚡ デイトレード（15m足 × 最大900本・48本SQ突破＋即時約定＋遅延シャンデリアトレール）
+    # ② ⚡ デイトレード（1h足 × 最大720本＝約30日間・24hSQ突破＋+1.0Rリスク7割カット＋遅延トレール）
     # =====================================================================
     elif pfx == "デイトレード":
-        src_df = df_15m if (df_15m is not None and not df_15m.empty and len(df_15m) >= 210) else None
+        src_df = df_1h if (df_1h is not None and not df_1h.empty and len(df_1h) >= 120) else None
         if src_df is None:
             return empty_res
-        sub = src_df.tail(900).sort_index()
+        sub = src_df.tail(720).sort_index()
         n_bars = len(sub)
 
         op = sub["Open"].values.astype(float)
@@ -929,11 +977,14 @@ def _run_crypto_walk_forward(
         dts_jst = (sub.index + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M").tolist()
 
         s_cl = pd.Series(cl)
-        ema200 = s_cl.ewm(span=200, adjust=False).mean().values
-        b_reg = _build_btc_15m_regime(btc_15m)
+        ema100 = s_cl.ewm(span=100, adjust=False).mean().values
+        b_1h_reg = _build_btc_1h_regime(btc_1h)
+        b_1d_reg = _build_btc_1d_regime(btc_1d, sma_len=50, force_all_symbols=True)
 
-        max_hold = 192
-        idx = 208
+        max_hold = 72
+        idx_start = 104
+        bh_return_pct = round(((float(cl[-1]) - float(cl[idx_start])) / max(float(cl[idx_start]), 1e-12)) * 100.0, 2)
+        idx = idx_start
         while idx < n_bars - 2:
             # 1. 薄商い・ストップ狩り時間帯回避（UTC 20:00-23:59 / JST 05:00-08:59）
             if 20 <= int(h_utc[idx]) < 24:
@@ -941,14 +992,17 @@ def _run_crypto_walk_forward(
                 idx += 1
                 continue
 
-            # 2. 4重環境認識フィルター（銘柄EMA200上昇 ＋ BTC15m常時レジーム ＋ 対BTC 24h RS > 0 ＋ レンジER >= 0.22）
-            own_trend_ok = bool((cl[idx] > ema200[idx]) and (ema200[idx] >= ema200[idx - 8]))
-            b_pos = _lookup_btc_pos(ts_i8[idx], b_reg)
-            btc_ok = bool(b_reg["ok"][b_pos]) if b_pos >= 0 else True
+            # 2. 確定済み日足BTCレジーム（SMA50上）＋ BTC1h常時レジーム ＋ 銘柄EMA100上昇 ＋ 対BTC 24h RS > 0 ＋ レンジER >= 0.22
+            btc_daily_ok = _is_btc_daily_bull(sub.index[idx], b_1d_reg)
+            b_pos = _lookup_btc_pos(ts_i8[idx], b_1h_reg)
+            btc_1h_ok = bool(b_1h_reg["ok"][b_pos]) if b_pos >= 0 else True
+            btc_ok = bool(btc_daily_ok and btc_1h_ok)
+
+            own_trend_ok = bool((cl[idx] > ema100[idx]) and (ema100[idx] >= ema100[idx - 6]))
             rs_ok = True
-            if is_alt and b_pos >= 0 and idx >= 96:
-                sym_24h = (cl[idx] - cl[idx - 96]) / max(cl[idx - 96], 1e-12) * 100.0
-                btc_24h = float(b_reg["ret_24h"][b_pos])
+            if is_alt and b_pos >= 0 and idx >= 24:
+                sym_24h = (cl[idx] - cl[idx - 24]) / max(cl[idx - 24], 1e-12) * 100.0
+                btc_24h = float(b_1h_reg["ret_24h"][b_pos])
                 rs_ok = bool(sym_24h > btc_24h)
             er_16 = _compute_er_at(cl, idx, 16)
             er_ok = bool(er_16 >= 0.22)
@@ -960,35 +1014,35 @@ def _run_crypto_walk_forward(
                 idx += 1
                 continue
 
-            # 3. シグナル条件：48本（12h）高値ブレイク ＋ 出来高伴走 ＋ ボラ収縮（スクイーズ）＋ 上ヒゲ・クライマックス除外
-            dc48_hi = float(np.max(hi[idx - 48:idx]))
-            if not ((cl[idx] > dc48_hi) and (cl[idx] > op[idx])):
+            # 3. シグナル条件：24時間高値ブレイク ＋ 出来高伴走 ＋ ボラ収縮（スクイーズ）＋ 上ヒゲ・クライマックス除外
+            dc24_hi = float(np.max(hi[idx - 24:idx]))
+            if not ((cl[idx] > dc24_hi) and (cl[idx] > op[idx])):
                 idx += 1
                 continue
 
-            rvol_i = float(vo[idx]) / max(float(np.mean(vo[idx - 48:idx])), 1.0)
-            atr_prev = _compute_atr_at(hi, lo, cl, idx - 1, 14)
-            atr_48 = _compute_atr_at(hi, lo, cl, idx - 1, 48)
-            atr_20 = _compute_atr_at(hi, lo, cl, idx, 20)
+            rvol_i = float(vo[idx]) / max(float(np.mean(vo[idx - 24:idx])), 1.0)
+            atr_prev_14 = _compute_atr_at(hi, lo, cl, idx - 1, 14)
+            atr_prev_48 = _compute_atr_at(hi, lo, cl, idx - 1, 48)
+            atr_14 = _compute_atr_at(hi, lo, cl, idx, 14)
             u_wick_i = (hi[idx] - max(op[idx], cl[idx])) / max(hi[idx] - lo[idx], 1e-12)
             body_i = cl[idx] - op[idx]
 
             if not (
-                rvol_i >= 1.4
-                and atr_prev <= atr_48 * 1.15
+                rvol_i >= 1.35
+                and atr_prev_14 <= atr_prev_48 * 1.15
                 and u_wick_i <= 0.40
-                and body_i <= atr_20 * 2.5
+                and body_i <= atr_14 * 2.5
             ):
                 regime_skips += 1
                 idx += 1
                 continue
 
-            # 4. 順張りブレイクは次足始値で即時約定（逆選択排除）
+            # 4. 順張りブレイクは次足始値で即時約定
             ent_idx = idx + 1
             entry_px = float(op[ent_idx]) * (1.0 + cost_rate * 0.20)
-            sl_min = entry_px * max(cost_rate * 10.0, 0.018)
-            sl_max = entry_px * 0.055
-            sl_dist = float(np.clip(atr_20 * 2.2, sl_min, max(sl_min * 1.05, sl_max)))
+            sl_min = entry_px * max(cost_rate * 10.0, 0.020)
+            sl_max = entry_px * 0.065
+            sl_dist = float(np.clip(atr_14 * 2.2, sl_min, max(sl_min * 1.05, sl_max)))
             sl_px = entry_px - sl_dist
             qty_t = _calc_qty_t(entry_px, sl_dist)
 
@@ -1019,10 +1073,12 @@ def _run_crypto_walk_forward(
                         break
 
                     peak_hi = max(peak_hi, float(hi[j]))
-                    if peak_hi >= entry_px + sl_dist * 1.5:
+                    if peak_hi >= entry_px + sl_dist * 1.0:
+                        sl_px = max(sl_px, entry_px - sl_dist * 0.30)
+                    if peak_hi >= entry_px + sl_dist * 1.4:
                         trail_active = True
                     if trail_active:
-                        atr_j = _compute_atr_at(hi, lo, cl, j, 20)
+                        atr_j = _compute_atr_at(hi, lo, cl, j, 14)
                         trail_dist = max(atr_j * 2.5, sl_dist * 0.90)
                         trail_px = peak_hi - trail_dist
                         if trail_px > sl_px:
@@ -1043,14 +1099,14 @@ def _run_crypto_walk_forward(
             elif outcome == "SL_HIT":
                 out_lbl = f"🛡️ ボラ逆指値SL ({r_mult:+.2f}R)"
             else:
-                out_lbl = f"{'⭕ 48h満期利確' if rcat == 'WIN' else ('🛡️ 48h満期損切' if rcat == 'LOSE' else '⚖️ 48h満期撤退')} ({r_mult:+.2f}R)"
+                out_lbl = f"{'⭕ 72h満期利確' if rcat == 'WIN' else ('🛡️ 72h満期損切' if rcat == 'LOSE' else '⚖️ 72h満期撤退')} ({r_mult:+.2f}R)"
 
             prof_jpy = round(entry_px * qty_t * usdjpy * net_ret, 0)
             gross_jpy = round(entry_px * qty_t * usdjpy * gross_ret, 0)
             rows_out.append({
                 "date": dts_jst[ent_idx].split(" ")[0],
-                "entry_hm": f"{dts_jst[ent_idx].split(' ')[1]}(SQ突破)",
-                "plan_short": "デイトレ(48本SQ+遅延トレール)",
+                "entry_hm": f"{dts_jst[ent_idx].split(' ')[1]}(24h突破)",
+                "plan_short": "デイトレ(1h24hSQ+遅延トレール)",
                 "entry_str": fmt_usdt(entry_px),
                 "exit_str": fmt_usdt(exit_px),
                 "outcome": out_lbl,
@@ -1061,11 +1117,11 @@ def _run_crypto_walk_forward(
                 "_gross_jpy": gross_jpy,
                 "_session": _jst_session_bucket(sub.index[ent_idx]),
             })
-            cooldown = 6 if rcat == "LOSE" else 0
+            cooldown = 4 if rcat == "LOSE" else 0
             idx = end_j + 1 + cooldown
 
     # =====================================================================
-    # ③ 📈 スイングトレード（1d足 × 直近250日・Donchian20日突破/EMA20押目・即エントリー＋遅延トレール）
+    # ③ 📈 スイングトレード（1d足 × 直近250日・v5.1実証済み好成績ロジック完全維持）
     # =====================================================================
     elif pfx == "スイングトレード":
         if df_1d is None or df_1d.empty or len(df_1d) < 40:
@@ -1084,7 +1140,9 @@ def _run_crypto_walk_forward(
         b_reg = _build_btc_1d_regime(btc_1d, sma_len=50)
 
         max_hold = 45
-        idx = 25
+        idx_start = 25
+        bh_return_pct = round(((float(cl[-1]) - float(cl[idx_start])) / max(float(cl[idx_start]), 1e-12)) * 100.0, 2)
+        idx = idx_start
         while idx < n_bars - 2:
             # 1. BTC日足常時レジーム ＋ 対BTC 14d RS > 0 ＋ レンジER >= 0.22
             b_pos = _lookup_btc_pos(ts_i8[idx], b_reg)
@@ -1217,12 +1275,12 @@ def _run_crypto_walk_forward(
             idx = end_j + 1 + cooldown
 
     # =====================================================================
-    # ④ 💎 バイ＆ホールド（1d足 × 直近250日・poc_1wk完全排除・GC押目Maker＋+3R原資30%回収＋2日連続SMA50割れ確認）
+    # ④ 💎 バイ＆ホールド（1d足 × 365日・長期突破/SMA50押し目ハイブリッド＆即時約定＋+2.5R回収＋遅延トレール）
     # =====================================================================
     else:
-        if df_1d is None or df_1d.empty or len(df_1d) < 105:
+        if df_1d is None or df_1d.empty or len(df_1d) < 70:
             return empty_res
-        sub = df_1d.tail(250).sort_index()
+        sub = df_1d.tail(365).sort_index()
         n_bars = len(sub)
 
         op = sub["Open"].values.astype(float)
@@ -1232,12 +1290,13 @@ def _run_crypto_walk_forward(
         ts_i8 = sub.index.asi8
         dts = sub.index.strftime("%Y-%m-%d").tolist()
 
-        b_reg = _build_btc_1d_regime(btc_1d, sma_len=100)
+        b_reg = _build_btc_1d_regime(btc_1d, sma_len=100, force_all_symbols=True)
 
-        expire_bars = 3
-        idx = 100
+        idx_start = 60
+        bh_return_pct = round(((float(cl[-1]) - float(cl[idx_start])) / max(float(cl[idx_start]), 1e-12)) * 100.0, 2)
+        idx = idx_start
         while idx < n_bars - 2:
-            # 1. BTC日足マクロレジーム（BTC > SMA100 かつ 急落日除外）
+            # 1. BTC日足長期マクロレジーム（BTC > SMA100 かつ 急落日除外）
             b_pos = _lookup_btc_pos(ts_i8[idx], b_reg)
             btc_ok = bool(b_reg["ok"][b_pos]) if b_pos >= 0 else True
             if not btc_ok:
@@ -1246,45 +1305,34 @@ def _run_crypto_walk_forward(
                 idx += 1
                 continue
 
-            # 2. 銘柄マクロ強気（SMA50 > SMA200）＋ SMA50押し目反発陽線
+            # 2. ハイブリッド・シグナル条件（長期50日突破型 OR 上昇中SMA50押し目反発型）
             sma50_i = float(np.mean(cl[idx - 49:idx + 1]))
-            sma200_win = min(200, idx + 1)
-            sma200_i = float(np.mean(cl[idx - sma200_win + 1:idx + 1]))
+            sma50_prev10 = float(np.mean(cl[idx - 59:idx - 9]))
+            dc50_hi = float(np.max(hi[idx - 50:idx]))
             rsi_i = _compute_rsi_at(cl, idx, 14)
+            u_wick_i = (hi[idx] - max(op[idx], cl[idx])) / max(hi[idx] - lo[idx], 1e-12)
 
-            sig = bool(
-                (sma50_i > sma200_i)
+            cond_brk = bool((cl[idx] > dc50_hi) and (cl[idx] > sma50_i) and (cl[idx] > op[idx]))
+            cond_dip = bool(
+                (sma50_i > sma50_prev10)
                 and (lo[idx] <= sma50_i * 1.03)
-                and (cl[idx] >= sma50_i * 0.98)
+                and (cl[idx] > sma50_i)
                 and (cl[idx] > op[idx])
-                and (rsi_i <= 58.0)
+                and (rsi_i <= 62.0)
             )
-            if not sig:
+            if not ((cond_brk or cond_dip) and u_wick_i <= 0.40):
                 idx += 1
                 continue
 
-            # 3. Maker指値待ち伏せ（有効期限3日）
-            limit_px = float(op[idx] + (cl[idx] - op[idx]) * 0.50)
-            filled_k = -1
-            entry_px = 0.0
-            for k in range(idx + 1, min(idx + 1 + expire_bars, n_bars - 1)):
-                if lo[k] < limit_px:
-                    filled_k = k
-                    entry_px = float(op[k]) if op[k] < limit_px else limit_px
-                    break
-
-            if filled_k < 0:
-                limit_expired += 1
-                idx += 1
-                continue
-
-            # 4. 初期SL ＆ +3.0Rで30%原資回収（建値ロックなし）＋ 2日連続SMA50明確割れ確認まで無制限ホールド
+            # 3. 次足始値で即時約定（本命トレンド取り逃し防止）
+            ent_idx = idx + 1
+            entry_px = float(op[ent_idx]) * (1.0 + cost_rate * 0.20)
             atr_14 = _compute_atr_at(hi, lo, cl, idx, 14)
             sl_min = entry_px * max(cost_rate * 20.0, 0.100)
             sl_max = entry_px * 0.220
             sl_dist = float(np.clip(atr_14 * 2.8, sl_min, max(sl_min * 1.05, sl_max)))
             sl_px = entry_px - sl_dist
-            part_trig = entry_px + sl_dist * 3.0
+            part_trig = entry_px + sl_dist * 2.5
             qty_t = _calc_qty_t(entry_px, sl_dist)
 
             part_done = False
@@ -1293,17 +1341,19 @@ def _run_crypto_walk_forward(
             exit_px = raw_exit_px * 0.9995
             exit_fee = taker_fee
             outcome = ""
+            peak_hi = float(hi[ent_idx])
+            trail_active = False
 
-            if lo[filled_k] <= sl_px:
-                bar_rng = (hi[filled_k] - lo[filled_k]) / max(op[filled_k], 1e-12)
+            if lo[ent_idx] <= sl_px:
+                bar_rng = (hi[ent_idx] - lo[ent_idx]) / max(op[ent_idx], 1e-12)
                 sl_slip = min(0.015, 0.0005 + 0.15 * bar_rng)
                 raw_exit_px = sl_px
                 exit_px = sl_px * (1.0 - sl_slip)
                 exit_fee = taker_fee
-                end_j = filled_k
+                end_j = ent_idx
                 outcome = "SL_HIT"
             else:
-                for j in range(filled_k + 1, n_bars):
+                for j in range(ent_idx + 1, n_bars):
                     if lo[j] <= sl_px:
                         bar_rng = (hi[j] - lo[j]) / max(op[j], 1e-12)
                         sl_slip = min(0.015, 0.0005 + 0.15 * bar_rng)
@@ -1312,23 +1362,34 @@ def _run_crypto_walk_forward(
                         exit_px = (0.30 * part_trig + 0.70 * sl_fill) if part_done else sl_fill
                         exit_fee = (0.30 * maker_fee + 0.70 * taker_fee) if part_done else taker_fee
                         end_j = j
-                        outcome = "SL_HIT"
+                        outcome = "TRAIL_WIN" if (sl_px > entry_px or part_done) else "SL_HIT"
                         break
 
                     if (not part_done) and hi[j] > part_trig:
                         part_done = True
 
-                    if j >= filled_k + 5 and j >= 50:
-                        sma50_j = float(np.mean(cl[j - 49:j + 1]))
-                        sma50_prev = float(np.mean(cl[j - 50:j]))
-                        if cl[j] < sma50_j * 0.985 and cl[j - 1] < sma50_prev * 0.985:
-                            trail_fill = float(cl[j]) * 0.9995
-                            raw_exit_px = (0.30 * part_trig + 0.70 * float(cl[j])) if part_done else float(cl[j])
-                            exit_px = (0.30 * part_trig + 0.70 * trail_fill) if part_done else trail_fill
-                            exit_fee = (0.30 * maker_fee + 0.70 * taker_fee) if part_done else taker_fee
-                            end_j = j
-                            outcome = "SMA50_EXIT"
-                            break
+                    peak_hi = max(peak_hi, float(hi[j]))
+                    if peak_hi >= entry_px + sl_dist * 2.0:
+                        trail_active = True
+
+                    if trail_active:
+                        if j >= ent_idx + 5 and j >= 50:
+                            sma50_j = float(np.mean(cl[j - 49:j + 1]))
+                            sma50_prev = float(np.mean(cl[j - 50:j]))
+                            if cl[j] < sma50_j * 0.985 and cl[j - 1] < sma50_prev * 0.985:
+                                trail_fill = float(cl[j]) * 0.9995
+                                raw_exit_px = (0.30 * part_trig + 0.70 * float(cl[j])) if part_done else float(cl[j])
+                                exit_px = (0.30 * part_trig + 0.70 * trail_fill) if part_done else trail_fill
+                                exit_fee = (0.30 * maker_fee + 0.70 * taker_fee) if part_done else taker_fee
+                                end_j = j
+                                outcome = "SMA50_EXIT"
+                                break
+
+                        atr_j = _compute_atr_at(hi, lo, cl, j, 14)
+                        trail_dist = max(atr_j * 3.2, sl_dist * 1.0)
+                        trail_px = peak_hi - trail_dist
+                        if trail_px > sl_px:
+                            sl_px = trail_px
 
             if not outcome:
                 end_j = n_bars - 1
@@ -1339,24 +1400,26 @@ def _run_crypto_walk_forward(
                 outcome = "HOLD_MARK"
 
             gross_ret = (raw_exit_px - entry_px) / entry_px
-            net_ret = ((exit_px - entry_px) / entry_px) - (maker_fee + exit_fee)
+            net_ret = ((exit_px - entry_px) / entry_px) - (taker_fee + exit_fee)
             r_mult = net_ret / max(sl_dist / entry_px, 0.02)
             rcat = "WIN" if r_mult >= 0.20 else ("LOSE" if r_mult <= -0.20 else "SCRATCH")
-            part_tag = "+3R回収済" if part_done else "全保有"
+            part_tag = "+2.5R回収済" if part_done else "全保有"
 
             if outcome == "SMA50_EXIT":
                 out_lbl = f"{'⭕ 2日SMA50割れトレール利確' if rcat == 'WIN' else ('🛡️ 2日SMA50割れ撤退' if rcat == 'LOSE' else '⚖️ 2日SMA50建値撤退')}[{part_tag}] ({r_mult:+.2f}R)"
+            elif outcome == "TRAIL_WIN":
+                out_lbl = f"⭕ 長期シャンデリア利確[{part_tag}] ({r_mult:+.2f}R)"
             elif outcome == "SL_HIT":
-                out_lbl = f"{'⭕ +3R原資回収後SL' if rcat != 'LOSE' else '🛡️ 長期防衛SL'}[{part_tag}] ({r_mult:+.2f}R)"
+                out_lbl = f"🛡️ 長期防衛SL[{part_tag}] ({r_mult:+.2f}R)"
             else:
                 out_lbl = f"📈 保有中含み[{part_tag}] ({r_mult:+.2f}R)"
 
             prof_jpy = round(entry_px * qty_t * usdjpy * net_ret, 0)
             gross_jpy = round(entry_px * qty_t * usdjpy * gross_ret, 0)
             rows_out.append({
-                "date": dts[filled_k],
-                "entry_hm": f"{end_j - filled_k + 1}d保有({part_tag})",
-                "plan_short": "バイ＆ホールド(GC押目)",
+                "date": dts[ent_idx],
+                "entry_hm": f"{end_j - ent_idx + 1}d保有({part_tag})",
+                "plan_short": "バイ＆ホールド(長期突破/押目)",
                 "entry_str": fmt_usdt(entry_px),
                 "exit_str": fmt_usdt(exit_px),
                 "outcome": out_lbl,
@@ -1370,7 +1433,7 @@ def _run_crypto_walk_forward(
             idx = end_j + 1 + cooldown
 
     # =====================================================================
-    # 統計集計（期待値R・ペイオフレシオ・コスト控除前後・ノイズ耐性指標・セッション別勝率）
+    # 統計集計（期待値R・ペイオフレシオ・コスト控除前後・対単純保有α・セッション別勝率）
     # =====================================================================
     traded = list(rows_out)
     n_trades = len(traded)
@@ -1428,6 +1491,9 @@ def _run_crypto_walk_forward(
         if dd > max_dd:
             max_dd = dd
 
+    wf_return_pct = round(sum(float(r["return_pct"]) for r in traded), 2) if traded else 0.0
+    alpha_pct = round(wf_return_pct - bh_return_pct, 2)
+
     best_session_label = ""
     if is_short_term and traded:
         sess_map = {}
@@ -1476,6 +1542,9 @@ def _run_crypto_walk_forward(
         "expectancy_r": expectancy_r,
         "regime_skips": regime_skips,
         "limit_expired": limit_expired,
+        "bh_return_pct": bh_return_pct,
+        "wf_return_pct": wf_return_pct,
+        "alpha_pct": alpha_pct,
         "_gp_jpy": gp,
         "_gl_jpy": gl,
         "history_rows": display_rows,
@@ -1528,6 +1597,7 @@ def analyze_crypto_symbol(
     parallel_fetch: bool = True,
     btc_15m: pd.DataFrame = None,
     btc_1d: pd.DataFrame = None,
+    btc_1h: pd.DataFrame = None,
 ) -> dict:
     s = normalize_symbol(sym)
     meta = resolve_crypto_metadata(s)
@@ -1536,14 +1606,16 @@ def analyze_crypto_symbol(
     btc_reg = btc_regime if isinstance(btc_regime, dict) else compute_btc_market_regime(btc_5m)
     need_deriv = not (isinstance(bulk_deriv_map, dict) and s in bulk_deriv_map)
 
-    lim_15m = 600 if pfx == "スキャルピング" else (900 if pfx == "デイトレード" else 0)
-    need_15m = (lim_15m > 0)
+    need_15m = (pfx == "スキャルピング")
+    need_1h = (pfx == "デイトレード")
+    lim_1d = 365 if pfx == "バイ＆ホールド" else 250
 
     if parallel_fetch:
-        with ThreadPoolExecutor(max_workers=7) as ex:
+        with ThreadPoolExecutor(max_workers=8) as ex:
             f_5m = ex.submit(fetch_crypto_5m_cached, s, 300)
-            f_15m = ex.submit(fetch_crypto_15m_cached, s, lim_15m) if need_15m else None
-            f_1d = ex.submit(fetch_crypto_1d_cached, s, 250)
+            f_15m = ex.submit(fetch_crypto_15m_cached, s, 600) if need_15m else None
+            f_1h = ex.submit(fetch_crypto_1h_cached, s, 720) if need_1h else None
+            f_1d = ex.submit(fetch_crypto_1d_cached, s, lim_1d)
             f_1wk = ex.submit(fetch_crypto_1wk_cached, s, 150)
             f_drv = ex.submit(fetch_crypto_derivatives_metrics, s) if need_deriv else None
             f_ob = ex.submit(fetch_orderbook_depth, s, 40) if with_orderbook else None
@@ -1551,6 +1623,7 @@ def analyze_crypto_symbol(
 
             df_5m = f_5m.result()
             df_15m = f_15m.result() if f_15m is not None else None
+            df_1h = f_1h.result() if f_1h is not None else None
             df_1d = f_1d.result()
             df_1wk = f_1wk.result()
             deriv = f_drv.result() if f_drv is not None else bulk_deriv_map[s]
@@ -1558,8 +1631,9 @@ def analyze_crypto_symbol(
             sh_intel = f_intel.result()
     else:
         df_5m = fetch_crypto_5m_cached(s, 300)
-        df_15m = fetch_crypto_15m_cached(s, lim_15m) if need_15m else None
-        df_1d = fetch_crypto_1d_cached(s, 250)
+        df_15m = fetch_crypto_15m_cached(s, 600) if need_15m else None
+        df_1h = fetch_crypto_1h_cached(s, 720) if need_1h else None
+        df_1d = fetch_crypto_1d_cached(s, lim_1d)
         df_1wk = fetch_crypto_1wk_cached(s, 150)
         deriv = bulk_deriv_map[s] if not need_deriv else fetch_crypto_derivatives_metrics(s)
         ob = fetch_orderbook_depth(s, depth=40) if with_orderbook else {"valid": False}
@@ -1757,6 +1831,7 @@ def analyze_crypto_symbol(
         df_5m, df_15m, df_1d, s, style, usdjpy,
         total_cap_jpy, risk_pct, cost_rate=cost_rate,
         btc_5m=btc_5m, btc_15m=btc_15m, btc_1d=btc_1d,
+        df_1h=df_1h, btc_1h=btc_1h,
     )
     ft_bonus = 0.0
     if wf.get("sample_sufficient", False):
@@ -1872,17 +1947,18 @@ def fetch_focused_crypto_detail(sym: str, style: str, usdjpy: float, total_cap_j
     """フォーカス対象銘柄の精密解析（実板・OI4象限・コンフルエンス）を25秒短TTLキャッシュ"""
     active_boosts = set(boosts_tuple)
     pfx = get_style_spec(style).get("pfx", "デイトレード")
-    btc_lim_15m = 600 if pfx == "スキャルピング" else (900 if pfx == "デイトレード" else 0)
-    need_btc_15m = (btc_lim_15m > 0)
-    need_btc_1d = pfx in ("スイングトレード", "バイ＆ホールド")
+    need_btc_15m = (pfx == "スキャルピング")
+    need_btc_1h = (pfx == "デイトレード")
 
-    with ThreadPoolExecutor(max_workers=3) as ex_b:
+    with ThreadPoolExecutor(max_workers=4) as ex_b:
         f_b5 = ex_b.submit(fetch_crypto_5m_cached, "BTC", 300)
-        f_b15 = ex_b.submit(fetch_crypto_15m_cached, "BTC", btc_lim_15m) if need_btc_15m else None
-        f_b1d = ex_b.submit(fetch_crypto_1d_cached, "BTC", 250) if need_btc_1d else None
+        f_b15 = ex_b.submit(fetch_crypto_15m_cached, "BTC", 600) if need_btc_15m else None
+        f_b1h = ex_b.submit(fetch_crypto_1h_cached, "BTC", 720) if need_btc_1h else None
+        f_b1d = ex_b.submit(fetch_crypto_1d_cached, "BTC", 365)
         btc_5m = f_b5.result()
         btc_15m = f_b15.result() if f_b15 is not None else None
-        btc_1d = f_b1d.result() if f_b1d is not None else None
+        btc_1h = f_b1h.result() if f_b1h is not None else None
+        btc_1d = f_b1d.result()
 
     btc_regime = compute_btc_market_regime(btc_5m)
     return analyze_crypto_symbol(
@@ -1894,6 +1970,7 @@ def fetch_focused_crypto_detail(sym: str, style: str, usdjpy: float, total_cap_j
         parallel_fetch=True,
         btc_15m=btc_15m,
         btc_1d=btc_1d,
+        btc_1h=btc_1h,
     )
 
 
@@ -1902,21 +1979,22 @@ def scan_crypto_universe(style: str, usdjpy: float, total_cap_jpy: float, risk_p
     """2段階高速スキャン（ニュース分離・並列初期通信＋6並列一括OHLCV解析）"""
     active_boosts = set(boosts_tuple)
     pfx = get_style_spec(style).get("pfx", "デイトレード")
-    btc_lim_15m = 600 if pfx == "スキャルピング" else (900 if pfx == "デイトレード" else 0)
-    need_btc_15m = (btc_lim_15m > 0)
-    need_btc_1d = pfx in ("スイングトレード", "バイ＆ホールド")
+    need_btc_15m = (pfx == "スキャルピング")
+    need_btc_1h = (pfx == "デイトレード")
 
-    with ThreadPoolExecutor(max_workers=5) as ex_init:
+    with ThreadPoolExecutor(max_workers=6) as ex_init:
         f_spot = ex_init.submit(fetch_exchange_spot_tickers)
         f_deriv = ex_init.submit(fetch_all_derivatives_bulk)
         f_btc = ex_init.submit(fetch_crypto_5m_cached, "BTC", 300)
-        f_b15 = ex_init.submit(fetch_crypto_15m_cached, "BTC", btc_lim_15m) if need_btc_15m else None
-        f_b1d = ex_init.submit(fetch_crypto_1d_cached, "BTC", 250) if need_btc_1d else None
+        f_b15 = ex_init.submit(fetch_crypto_15m_cached, "BTC", 600) if need_btc_15m else None
+        f_b1h = ex_init.submit(fetch_crypto_1h_cached, "BTC", 720) if need_btc_1h else None
+        f_b1d = ex_init.submit(fetch_crypto_1d_cached, "BTC", 365)
         spot_list = f_spot.result()
         bulk_deriv = f_deriv.result()
         btc_5m = f_btc.result()
         btc_15m = f_b15.result() if f_b15 is not None else None
-        btc_1d = f_b1d.result() if f_b1d is not None else None
+        btc_1h = f_b1h.result() if f_b1h is not None else None
+        btc_1d = f_b1d.result()
 
     spot_map = {x["symbol"]: x for x in spot_list}
 
@@ -1956,7 +2034,7 @@ def scan_crypto_universe(style: str, usdjpy: float, total_cap_jpy: float, risk_p
                 sym, style, usdjpy, btc_5m, total_cap_jpy, risk_pct,
                 active_boosts, None, bulk_deriv, btc_regime,
                 spot_map.get(sym), False, False,
-                btc_15m, btc_1d
+                btc_15m, btc_1d, btc_1h
             ): sym
             for sym, _, _, _ in universe
         }
@@ -1981,6 +2059,8 @@ def scan_crypto_universe(style: str, usdjpy: float, total_cap_jpy: float, risk_p
     tot_gp_jpy = 0.0
     tot_gl_jpy = 0.0
     weighted_exp_sum = 0.0
+    bh_rets = []
+    wf_rets = []
 
     for r in results:
         w_item = r.get("forward_test") or {}
@@ -1993,11 +2073,17 @@ def scan_crypto_universe(style: str, usdjpy: float, total_cap_jpy: float, risk_p
         tot_gp_jpy += float(w_item.get("_gp_jpy", 0.0))
         tot_gl_jpy += float(w_item.get("_gl_jpy", 0.0))
         weighted_exp_sum += float(w_item.get("expectancy_r", 0.0)) * t_n
+        bh_rets.append(float(w_item.get("bh_return_pct", 0.0)))
+        wf_rets.append(float(w_item.get("wf_return_pct", 0.0)))
 
     weighted_exp_r = round(weighted_exp_sum / max(tot_trades, 1), 3) if tot_trades > 0 else 0.0
     portfolio_pf = min(round(tot_gp_jpy / tot_gl_jpy, 2), 10.0) if tot_gl_jpy > 0 else (10.0 if tot_gp_jpy > 0 else 0.0)
+    avg_bh_ret = round(float(np.mean(bh_rets)), 2) if bh_rets else 0.0
+    avg_wf_ret = round(float(np.mean(wf_rets)), 2) if wf_rets else 0.0
+    avg_alpha_ret = round(avg_wf_ret - avg_bh_ret, 2)
 
     portfolio_wf = {
+        "style_pfx": pfx,
         "scanned_symbols": len(results),
         "total_trades": tot_trades,
         "total_wins": tot_wins,
@@ -2006,6 +2092,9 @@ def scan_crypto_universe(style: str, usdjpy: float, total_cap_jpy: float, risk_p
         "total_gross_jpy": round(tot_gross_jpy, 0),
         "weighted_expectancy_r": weighted_exp_r,
         "portfolio_pf": portfolio_pf,
+        "avg_bh_return_pct": avg_bh_ret,
+        "avg_wf_return_pct": avg_wf_ret,
+        "avg_alpha_pct": avg_alpha_ret,
     }
 
     scan_meta = {
@@ -2249,6 +2338,9 @@ def build_crypto_verdict_html(r: dict, usdjpy: float) -> str:
     gross_col = "#10b981" if gross_jpy >= 0 else "#ef4444"
     exp_r_val = float(wf.get("expectancy_r", 0.0))
     exp_r_col = "#10b981" if exp_r_val > 0 else ("#ef4444" if exp_r_val < 0 else "#fde047")
+    bh_pct = float(wf.get("bh_return_pct", 0.0))
+    alpha_pct = float(wf.get("alpha_pct", 0.0))
+    alpha_col = "#10b981" if alpha_pct >= 0 else "#ef4444"
     wf_tf_s = f" ｜ {html.escape(wf.get('wf_tf_label', ''))}" if wf.get("wf_tf_label") else ""
     sess_s = f" ｜ 最強時間帯: <b>{html.escape(wf.get('best_session_label', ''))}</b>" if wf.get("best_session_label") else ""
     samp_warn_s = ' <span style="color:#f59e0b;">(サンプル不足)</span>' if not wf.get("sample_sufficient", True) else ""
@@ -2297,7 +2389,8 @@ def build_crypto_verdict_html(r: dict, usdjpy: float) -> str:
         f'約定 <b>{wf["total_days"]}戦</b> (指値失効 <b>{wf.get("limit_expired", 0)}</b> / 環境回避 <b>{wf.get("regime_skips", 0)}</b>) ｜ '
         f'期待値: <b style="color:{exp_r_col};">{exp_r_val:+.3f}R</b>{samp_warn_s} (勝率 <b>{wf["actual_win_rate"]}%</b> / 平均勝 <b>+{wf.get("avg_win_r", 0)}R</b> / 負 <b>-{wf.get("avg_loss_r", 0)}R</b> / RR <b>{wf.get("payoff_ratio", 0)}</b>) ｜ '
         f'PF: <b>{wf["profit_factor"]}</b> (外れ値除去PF: <b>{wf.get("pf_ex_best", 0)}</b> / コスト前PF: <b>{wf.get("gross_pf", 0)}</b>) ｜ SQN: <b>{wf["sqn"]}</b> ｜ '
-        f'純損益: <b style="color:{tot_col};">{tot_jpy:+,.0f}円</b> (コスト前: <b style="color:{gross_col};">{gross_jpy:+,.0f}円</b>){sess_s}'
+        f'純損益: <b style="color:{tot_col};">{tot_jpy:+,.0f}円</b> (コスト前: <b style="color:{gross_col};">{gross_jpy:+,.0f}円</b>) ｜ '
+        f'同期間単純保有: <b>{bh_pct:+.2f}%</b> (超過α: <b style="color:{alpha_col};">{alpha_pct:+.2f}%</b>){sess_s}'
         f'</div>'
         f'{eq_svg}'
         f'<div class="admin-table-container"><table class="admin-table"><thead><tr><th>検証日(JST)</th><th>戦術</th><th>約定→決済</th><th>結果</th><th>純損益(円換算)</th></tr></thead><tbody>{rows_html}</tbody></table></div>'
@@ -3079,7 +3172,7 @@ with st.sidebar:
         ]
         saved_st = user_prefs.get("investment_style", style_list[0])
         idx_st = style_list.index(saved_st) if saved_st in style_list else 0
-        investment_style = st.selectbox("トレードスタイル", style_list, index=idx_st)
+        investment_style = st.selectbox("トレードスタイル", style_list, index=idx_st, key="sel_crypto_investment_style")
         saved_b = set(user_prefs.get("active_boosts", ["core_vol", "core_inst", "core_mom"]))
         ac_b = set()
         if st.checkbox("⚛️ 量子ボラティリティ＆効率性ER", value=("core_vol" in saved_b)):
@@ -3111,7 +3204,11 @@ with st.sidebar:
         "api_saver_mode": bool(api_saver_mode),
     }
     if new_prefs != user_prefs:
+        style_changed = (new_prefs.get("investment_style") != user_prefs.get("investment_style"))
         save_user_prefs(cu_active, new_prefs)
+        if style_changed:
+            st.session_state["focused_crypto_item"] = None
+            st.rerun()
 
     if st.button("🚪 ログアウト", use_container_width=True):
         st.session_state["authenticated_user"] = None
@@ -3264,21 +3361,31 @@ def _chip(lbl: str, val_s: str, chg_v: float) -> str:
 
 
 pwf = scan_meta.get("portfolio_wf") or {}
-pwf_chip = ""
-if pwf.get("total_trades", 0) > 0:
+p_style_pfx = html.escape(str(pwf.get("style_pfx") or get_style_spec(investment_style).get("pfx", "デイトレード")))
+p_sym_n = int(pwf.get("scanned_symbols", len(all_crypto_raw)))
+p_trades = int(pwf.get("total_trades", 0))
+p_bh = float(pwf.get("avg_bh_return_pct", 0.0))
+p_alpha = float(pwf.get("avg_alpha_pct", 0.0))
+p_alpha_col = "#10b981" if p_alpha >= 0 else "#ef4444"
+
+if p_trades > 0:
     p_exp = float(pwf.get("weighted_expectancy_r", 0.0))
     p_net = float(pwf.get("total_net_jpy", 0.0))
     p_grs = float(pwf.get("total_gross_jpy", 0.0))
     p_col = "#10b981" if p_net >= 0 else "#ef4444"
     p_bdr = "rgba(16,185,129,0.5)" if p_net >= 0 else "rgba(239,68,68,0.5)"
-    pwf_chip = (
-        f'<div class="lab-ribbon-chip" style="border-color:{p_bdr};">'
-        f'<span style="color:#c084fc;font-weight:800;">🧪 全{pwf.get("scanned_symbols", len(all_crypto_raw))}銘柄合算WF:</span>'
-        f'<b style="color:#f8fafc;">{pwf["total_trades"]}戦</b>'
-        f'<span style="color:#94a3b8;">/ 期待値</span><b style="color:{p_col};">{p_exp:+.2f}R</b>'
-        f'<span style="color:#94a3b8;">/ 合算PF</span><b style="color:#38bdf8;">{pwf.get("portfolio_pf", 0)}</b>'
-        f'<span style="color:#94a3b8;">/ 純損益</span><b style="color:{p_col};">{p_net:+,.0f}円</b>'
-        f'<span style="color:#94a3b8;">(コスト前 {p_grs:+,.0f}円)</span>'
+    p_bg = "rgba(16,185,129,0.10)" if p_net >= 0 else "rgba(239,68,68,0.10)"
+    pwf_banner = (
+        f'<div class="btc-guard-banner" style="background:{p_bg};border:1px solid {p_bdr};color:#e2e8f0;font-family:\'JetBrains Mono\',monospace;font-size:10.5px;">'
+        f'<span>🧪 [{p_style_pfx}] 全{p_sym_n}銘柄合算WF: <b>{p_trades}戦</b> / 期待値 <b style="color:{p_col};">{p_exp:+.2f}R</b> / 合算PF <b style="color:#38bdf8;">{pwf.get("portfolio_pf", 0)}</b> / 純損益 <b style="color:{p_col};">{p_net:+,.0f}円</b> (コスト前 {p_grs:+,.0f}円) ｜ 対単純保有α <b style="color:{p_alpha_col};">{p_alpha:+.2f}%</b> (単純保有 {p_bh:+.2f}%)</span>'
+        f'</div>'
+    )
+else:
+    p_bdr = "rgba(56,189,248,0.45)" if p_alpha >= 0 else "rgba(148,163,184,0.35)"
+    p_bg = "rgba(14,165,233,0.10)" if p_alpha >= 0 else "rgba(15,23,42,0.75)"
+    pwf_banner = (
+        f'<div class="btc-guard-banner" style="background:{p_bg};border:1px solid {p_bdr};color:#e2e8f0;font-family:\'JetBrains Mono\',monospace;font-size:10.5px;">'
+        f'<span>🧪 [{p_style_pfx}] 全{p_sym_n}銘柄合算WF: <b>0戦</b>（弱気・調整相場のため完全キャッシュ防衛中） ｜ 対単純保有α <b style="color:{p_alpha_col};">{p_alpha:+.2f}%</b> (同期間単純保有 {p_bh:+.2f}%)</span>'
         f'</div>'
     )
 
@@ -3290,7 +3397,6 @@ ribbon_html = (
     + alt_season_badge
     + _chip("USD/JPY", f"¥{usdjpy:.2f}", usdjpy_diff)
     + f'<div class="lab-ribbon-chip"><span style="color:#94a3b8;">F&G</span><b style="color:#fde047;">{fng["value"]} ({html.escape(fng["label"])})</b></div>'
-    + pwf_chip
 )
 
 st.markdown(
@@ -3304,6 +3410,7 @@ st.markdown(
     f'<span>{html.escape(btc_regime["badge"])}</span>'
     f'<span style="font-size:9.8px;color:#e2e8f0;font-weight:600;">{html.escape(btc_regime["detail"])}</span>'
     f'</div>'
+    f'{pwf_banner}'
     f'<div class="lab-thin-ribbon" style="margin-top:6px;margin-bottom:0;">{ribbon_html}</div>'
     f'</div>',
     unsafe_allow_html=True
