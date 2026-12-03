@@ -16,6 +16,7 @@ from core_crypto import (
     inject_force_scroll_top_js,
     fetch_crypto_5m_cached, fetch_crypto_1d_cached, fetch_crypto_1wk_cached,
     fetch_exchange_spot_tickers, fetch_crypto_news_feed,
+    fetch_crypto_ipo_announcements, fetch_recent_crypto_listings, fetch_crypto_ieo_news_feed,
     load_symbol_intel, sync_lab_to_shared,
     db_get, db_set, db_prefetch_keys,
     record_system_error, get_system_error_logs, clear_system_error_logs,
@@ -95,6 +96,42 @@ div[data-testid="stElementContainer"]:has(div.card-action-dock-marker) + div[dat
 div.element-container:has(div.card-action-dock-marker) + div[data-testid="stHorizontalBlock"] button[kind="primary"]{
     background:linear-gradient(135deg,rgba(14,116,144,0.48) 0%,rgba(30,58,138,0.58) 100%)!important;border:1px solid rgba(56,189,248,0.75)!important;color:#7dd3fc!important;
 }
+div[data-testid="stElementContainer"]:has(div.ieo-action-dock-marker),div.element-container:has(div.ieo-action-dock-marker){display:none!important;height:0!important;margin:0!important;padding:0!important;}
+div[data-testid="stElementContainer"]:has(div.ieo-action-dock-marker) + div[data-testid="stHorizontalBlock"],
+div.element-container:has(div.ieo-action-dock-marker) + div[data-testid="stHorizontalBlock"]{
+    display:grid!important;grid-template-columns:repeat(3,1fr)!important;gap:4px!important;margin-top:2px!important;margin-bottom:8px!important;background:rgba(7,11,20,0.85)!important;border:1px solid rgba(168,85,247,0.28)!important;border-radius:8px!important;padding:4px!important;
+}
+div[data-testid="stElementContainer"]:has(div.ieo-action-dock-marker) + div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"],
+div[data-testid="stElementContainer"]:has(div.ieo-action-dock-marker) + div[data-testid="stHorizontalBlock"] > div[data-testid="column"],
+div.element-container:has(div.ieo-action-dock-marker) + div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"],
+div.element-container:has(div.ieo-action-dock-marker) + div[data-testid="stHorizontalBlock"] > div[data-testid="column"]{
+    width:100%!important;min-width:0!important;flex:unset!important;
+}
+div[data-testid="stElementContainer"]:has(div.ieo-action-dock-marker) + div[data-testid="stHorizontalBlock"] [data-testid="stVerticalBlock"]{gap:0!important;}
+div[data-testid="stElementContainer"]:has(div.ieo-action-dock-marker) + div[data-testid="stHorizontalBlock"] button,
+div.element-container:has(div.ieo-action-dock-marker) + div[data-testid="stHorizontalBlock"] button{
+    height:26px!important;min-height:26px!important;max-height:26px!important;padding:0 4px!important;font-family:'Plus Jakarta Sans','JetBrains Mono',sans-serif!important;font-size:10.2px!important;font-weight:800!important;border-radius:6px!important;background:linear-gradient(180deg,rgba(15,23,42,0.95) 0%,rgba(2,6,23,0.98) 100%)!important;color:#e2e8f0!important;border:1px solid rgba(168,85,247,0.38)!important;white-space:nowrap!important;overflow:hidden!important;text-overflow:ellipsis!important;
+}
+div[data-testid="stElementContainer"]:has(div.ieo-action-dock-marker) + div[data-testid="stHorizontalBlock"] button[kind="primary"],
+div.element-container:has(div.ieo-action-dock-marker) + div[data-testid="stHorizontalBlock"] button[kind="primary"]{
+    background:linear-gradient(135deg,rgba(88,28,135,0.55) 0%,rgba(30,58,138,0.58) 100%)!important;border:1px solid rgba(192,132,252,0.75)!important;color:#e9d5ff!important;
+}
+div[data-testid="stElementContainer"]:has(div.ieo-ann-dock-marker),div.element-container:has(div.ieo-ann-dock-marker){display:none!important;height:0!important;margin:0!important;padding:0!important;}
+div[data-testid="stElementContainer"]:has(div.ieo-ann-dock-marker) + div[data-testid="stHorizontalBlock"],
+div.element-container:has(div.ieo-ann-dock-marker) + div[data-testid="stHorizontalBlock"]{
+    display:grid!important;grid-template-columns:repeat(2,1fr)!important;gap:4px!important;margin-top:2px!important;margin-bottom:8px!important;background:rgba(7,11,20,0.85)!important;border:1px solid rgba(56,189,248,0.24)!important;border-radius:8px!important;padding:4px!important;
+}
+div[data-testid="stElementContainer"]:has(div.ieo-ann-dock-marker) + div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"],
+div[data-testid="stElementContainer"]:has(div.ieo-ann-dock-marker) + div[data-testid="stHorizontalBlock"] > div[data-testid="column"],
+div.element-container:has(div.ieo-ann-dock-marker) + div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"],
+div.element-container:has(div.ieo-ann-dock-marker) + div[data-testid="stHorizontalBlock"] > div[data-testid="column"]{
+    width:100%!important;min-width:0!important;flex:unset!important;
+}
+div[data-testid="stElementContainer"]:has(div.ieo-ann-dock-marker) + div[data-testid="stHorizontalBlock"] [data-testid="stVerticalBlock"]{gap:0!important;}
+div[data-testid="stElementContainer"]:has(div.ieo-ann-dock-marker) + div[data-testid="stHorizontalBlock"] button,
+div.element-container:has(div.ieo-ann-dock-marker) + div[data-testid="stHorizontalBlock"] button{
+    height:26px!important;min-height:26px!important;max-height:26px!important;padding:0 6px!important;font-family:'Plus Jakarta Sans','JetBrains Mono',sans-serif!important;font-size:10.5px!important;font-weight:800!important;border-radius:6px!important;background:linear-gradient(180deg,rgba(15,23,42,0.95) 0%,rgba(2,6,23,0.98) 100%)!important;color:#7dd3fc!important;border:1px solid rgba(56,189,248,0.36)!important;white-space:nowrap!important;overflow:hidden!important;text-overflow:ellipsis!important;
+}
 div[data-testid="stPills"] > div, div[data-testid="stPills"] [role="radiogroup"], div[data-testid="stRadio"] [role="radiogroup"]{display:flex!important;flex-wrap:nowrap!important;overflow-x:auto!important;scrollbar-width:none!important;gap:5px!important;padding-bottom:3px!important;}
 div[data-testid="stPills"] > div::-webkit-scrollbar, div[data-testid="stPills"] [role="radiogroup"]::-webkit-scrollbar, div[data-testid="stRadio"] [role="radiogroup"]::-webkit-scrollbar{display:none!important;}
 div[data-testid="stPills"] button, div[data-testid="stRadio"] label{flex-shrink:0!important;white-space:nowrap!important;font-size:11px!important;padding:4px 9px!important;min-height:28px!important;}
@@ -104,6 +141,7 @@ div[data-testid="stPills"] button, div[data-testid="stRadio"] label{flex-shrink:
 .lab-thin-ribbon{display:flex!important;flex-wrap:nowrap!important;align-items:center!important;overflow-x:auto!important;-webkit-overflow-scrolling:touch!important;scrollbar-width:none!important;gap:6px!important;padding:3px 2px!important;margin-bottom:6px!important;white-space:nowrap!important;}
 .lab-thin-ribbon::-webkit-scrollbar{display:none!important;}
 .lab-ribbon-chip{display:inline-flex;align-items:center;gap:4px;background:rgba(15,23,42,0.88);border:1px solid rgba(148,163,184,0.2);border-radius:6px;padding:3px 8px;font-family:'JetBrains Mono',monospace;font-variant-numeric:tabular-nums;font-size:10.5px;flex-shrink:0;}
+.ieo-sec-header{background:linear-gradient(90deg,rgba(30,41,59,0.92) 0%,rgba(15,23,42,0.88) 100%);border:1px solid rgba(56,189,248,0.28);border-left:4px solid #a855f7;border-radius:9px;padding:7px 11px;margin-top:10px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;}
 .rank-card{background:linear-gradient(180deg,#0f172a 0%,#070b14 100%)!important;color:#f8fafc!important;border-radius:12px;padding:10px 12px;margin-top:6px;margin-bottom:3px;box-shadow:0 8px 22px rgba(0,0,0,0.55);border:1px solid rgba(148,163,184,0.22);border-left:4px solid #10b981;font-variant-numeric:tabular-nums;}
 .rank-card.card-dd-fused{border-left-color:#f97316;box-shadow:0 8px 24px rgba(0,0,0,0.58),inset 0 1px 0 rgba(249,115,22,0.22);}
 .rank-card.card-btc-guard{border-left-color:#ef4444;}
@@ -1815,6 +1853,373 @@ def render_crypto_card(r: dict, usdjpy: float, rank: int = None, kp: str = "card
 
 
 # =========================================================================
+# 5.5 新設「🆕 IEO・新規上場」タブ専用レンダー（100%実データ・4セクション構成）
+# =========================================================================
+def _navigate_to_crypto_focus(sym: str, style: str, usdjpy: float, total_cap_jpy: float, risk_pct: float, active_boosts: set, all_crypto_raw: list):
+    q_sym = normalize_symbol(sym)
+    found = next((x for x in all_crypto_raw if x["symbol"] == q_sym), None)
+    if not found:
+        with st.spinner(f"📡 {q_sym}/USDT の3階層MTF＆実板データを並列解析中..."):
+            found = fetch_focused_crypto_detail(
+                q_sym, style, usdjpy,
+                float(total_cap_jpy), float(risk_pct),
+                tuple(sorted(list(active_boosts)))
+            )
+    if found:
+        st.session_state["focused_crypto_item"] = found
+        st.session_state["scroll_top_trig"] = int(time.time() * 1000)
+        st.rerun()
+    else:
+        st.warning(f"⚠️ `{q_sym}` はまだ現物ローソク足が十分に形成されていないか、取引所データ未公開です。")
+
+
+def render_ieo_new_listings_tab(
+    usdjpy: float,
+    investment_style: str,
+    total_capital_jpy: float,
+    risk_tolerance_pct: float,
+    ac_b: set,
+    all_crypto_raw: list,
+):
+    with st.spinner("🆕 OKX / Bybit 公式新規上場・Pre-Market・IEO/Launchpool・国内IEO速報を並列取得中..."):
+        with ThreadPoolExecutor(max_workers=3) as ex_ieo:
+            f_listings = ex_ieo.submit(fetch_recent_crypto_listings, 90)
+            f_ann = ex_ieo.submit(fetch_crypto_ipo_announcements)
+            f_ieo_news = ex_ieo.submit(fetch_crypto_ieo_news_feed)
+            listings_all = f_listings.result() or []
+            ipo_anns = f_ann.result() or []
+            ieo_news = f_ieo_news.result() or []
+
+    pre_items = [x for x in listings_all if x.get("is_pre_listing")]
+    live_items = [x for x in listings_all if not x.get("is_pre_listing")]
+
+    # 上部サマリーチップバー ＆ 手動キャッシュ更新ボタン
+    ieo_ribbon = (
+        f'<div class="lab-ribbon-chip" style="border-color:rgba(245,158,11,0.5);"><span style="color:#94a3b8;">⏳ 上場前/Pre-Market</span><b style="color:#fde047;">{len(pre_items)}件</b></div>'
+        f'<div class="lab-ribbon-chip" style="border-color:rgba(16,185,129,0.5);"><span style="color:#94a3b8;">🆕 直近新規上場(90日)</span><b style="color:#6ee7b7;">{len(live_items)}件</b></div>'
+        f'<div class="lab-ribbon-chip" style="border-color:rgba(168,85,247,0.5);"><span style="color:#94a3b8;">🚀 公式アナウンス</span><b style="color:#e9d5ff;">{len(ipo_anns)}件</b></div>'
+        f'<div class="lab-ribbon-chip" style="border-color:rgba(56,189,248,0.5);"><span style="color:#94a3b8;">🇯🇵 国内・海外IEOニュース</span><b style="color:#7dd3fc;">{len(ieo_news)}件</b></div>'
+    )
+    st.markdown(f'<div class="lab-thin-ribbon">{ieo_ribbon}</div>', unsafe_allow_html=True)
+
+    if st.button("🔄 IEO・上場データを最新取得", key="btn_refresh_ieo_all", use_container_width=True):
+        fetch_recent_crypto_listings.clear()
+        fetch_crypto_ipo_announcements.clear()
+        fetch_crypto_ieo_news_feed.clear()
+        st.rerun()
+
+    # ---------------------------------------------------------------------
+    # セクション①：⏳ 上場前カウントダウン ＆ Pre-Market先行取引ボード
+    # ---------------------------------------------------------------------
+    st.markdown(
+        '<div class="ieo-sec-header" style="border-left-color:#f59e0b;">'
+        '<span style="font-size:12.5px;font-weight:900;color:#fde047;">⏳ ① 上場前カウントダウン ＆ Pre-Market先行取引ボード</span>'
+        '<span style="font-size:10px;color:#94a3b8;font-family:\'JetBrains Mono\',monospace;">OKX Pre-Open / Bybit Pre-Market</span>'
+        '</div>',
+        unsafe_allow_html=True
+    )
+    if not pre_items:
+        st.info("現在、OKX / Bybit公式API上でカウントダウン中の上場前銘柄はありません。")
+    else:
+        for p_idx, pit in enumerate(pre_items):
+            psym = pit["symbol"]
+            pm_px = float(pit.get("premarket_px") or 0.0)
+            pm_chg = float(pit.get("chg_24h") or 0.0)
+            pm_vol = float(pit.get("vol_usdt") or 0.0)
+            chg_c = "#10b981" if pm_chg >= 0 else "#ef4444"
+            px_disp = f"{fmt_usdt(pm_px)} ({fmt_jpy(pm_px, usdjpy)})" if pm_px > 0 else "現物板オープン待機"
+            chg_disp = f"{pm_chg:+.2f}%" if pm_px > 0 else "-"
+            vol_disp = f"${pm_vol / 1e6:,.2f}M" if pm_vol > 0 else "-"
+
+            st.markdown(
+                f'<div class="rank-card" style="border-left-color:#f59e0b;">'
+                f'<div class="card-top-meta">'
+                f'<div>'
+                f'<span class="pill-badge" style="background:rgba(245,158,11,0.22);border-color:#f59e0b;color:#fde047;font-weight:900;">{html.escape(pit.get("age_badge", "⏳ 上場前"))}</span>'
+                f'<span class="pill-badge" style="color:#7dd3fc;">{html.escape(pit.get("exchanges_label", "-"))}</span>'
+                f'</div>'
+                f'<span style="font-size:10px;color:#94a3b8;font-family:\'JetBrains Mono\',monospace;">上場予定: {html.escape(pit.get("list_jst", "-"))} JST</span>'
+                f'</div>'
+                f'<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">'
+                f'<div style="font-size:15.5px;font-weight:900;color:#f8fafc;font-family:\'JetBrains Mono\',monospace;">{html.escape(psym)}/USDT</div>'
+                f'<span style="font-size:10.5px;font-weight:800;color:{pit.get("phase_col", "#f59e0b")};">{html.escape(pit.get("phase_lbl", ""))}</span>'
+                f'</div>'
+                f'<div class="card-action-grid">'
+                f'<div class="card-action-cell"><div class="card-action-lbl">Pre-Market先行価格</div><div class="card-action-val" style="color:#fde047;">{px_disp}</div></div>'
+                f'<div class="card-action-cell"><div class="card-action-lbl">24h騰落率</div><div class="card-action-val" style="color:{chg_c};">{chg_disp}</div></div>'
+                f'<div class="card-action-cell"><div class="card-action-lbl">24h出来高</div><div class="card-action-val" style="color:#38bdf8;">{vol_disp}</div></div>'
+                f'<div class="card-action-cell"><div class="card-action-lbl">上場スケジュール</div><div class="card-action-val" style="color:#e2e8f0;">{html.escape(pit.get("list_jst", "-"))}</div></div>'
+                f'</div></div>',
+                unsafe_allow_html=True
+            )
+
+    # ---------------------------------------------------------------------
+    # セクション②：📊 直近新規上場（〜90日）パフォーマンス ＆ 実板壁トラッカー
+    # ---------------------------------------------------------------------
+    st.markdown(
+        '<div class="ieo-sec-header" style="border-left-color:#10b981;">'
+        '<span style="font-size:12.5px;font-weight:900;color:#6ee7b7;">📊 ② 直近新規上場（〜90日）パフォーマンス ＆ 実板壁トラッカー</span>'
+        '<span style="font-size:10px;color:#94a3b8;font-family:\'JetBrains Mono\',monospace;">初値比 / ATH下落率 / 実板壁</span>'
+        '</div>',
+        unsafe_allow_html=True
+    )
+
+    fc1, fc2 = st.columns([1.4, 1.4])
+    period_opts = ["すべて(90日)", "直近7日", "直近30日"]
+    sort_opts = ["上場が新しい順", "24h出来高順", "初値比リターン順"]
+    sel_period = fc1.selectbox("上場経過期間", period_opts, index=0, key="ieo_live_period", label_visibility="collapsed")
+    sel_sort = fc2.selectbox("並び替え", sort_opts, index=0, key="ieo_live_sort", label_visibility="collapsed")
+
+    filtered_live = list(live_items)
+    if sel_period == "直近7日":
+        filtered_live = [x for x in filtered_live if int(x.get("days_since", 999)) <= 7]
+    elif sel_period == "直近30日":
+        filtered_live = [x for x in filtered_live if int(x.get("days_since", 999)) <= 30]
+
+    if sel_sort == "24h出来高順":
+        filtered_live.sort(key=lambda x: float(x.get("vol_usdt") or 0.0), reverse=True)
+    elif sel_sort == "初値比リターン順":
+        filtered_live.sort(
+            key=lambda x: float(x["since_list_pct"]) if x.get("since_list_pct") is not None else -9999.0,
+            reverse=True
+        )
+    else:
+        filtered_live.sort(key=lambda x: int(x.get("list_ms") or 0), reverse=True)
+
+    if not filtered_live:
+        st.info("該当条件に一致する直近新規上場銘柄は現在ありません。")
+    else:
+        for l_idx, lit in enumerate(filtered_live):
+            lsym = lit["symbol"]
+            c_px = float(lit.get("curr_px") or 0.0)
+            chg_24 = float(lit.get("chg_24h") or 0.0)
+            vol_u = float(lit.get("vol_usdt") or 0.0)
+            init_o = float(lit.get("init_open") or 0.0)
+            ath_p = float(lit.get("ath_px") or 0.0)
+            s_pct = lit.get("since_list_pct")
+            ath_dd = lit.get("ath_dd_pct")
+
+            dc_col = "#10b981" if chg_24 >= 0 else "#ef4444"
+            s_col = "#10b981" if (s_pct is not None and s_pct >= 0) else "#ef4444"
+            s_txt = f"{s_pct:+.1f}%" if s_pct is not None else "-"
+            ath_txt = f"{ath_dd:+.1f}%" if ath_dd is not None else "-"
+            init_disp = f"{fmt_usdt(init_o)} ({s_txt})" if init_o > 0 else "-"
+            ath_disp = f"{fmt_usdt(ath_p)} ({ath_txt})" if ath_p > 0 else "-"
+
+            ob = lit.get("orderbook") or {}
+            drv = lit.get("deriv") or {}
+            extra_strips = []
+            if ob.get("valid"):
+                imb = float(ob.get("imbalance_pct", 0.0))
+                imb_c = "#10b981" if imb >= 0 else "#ef4444"
+                extra_strips.append(
+                    f'<span>板不均衡:<b style="color:{imb_c};">{imb:+.1f}%</b></span>'
+                    f'<span>最強買壁:<b style="color:#38bdf8;">{fmt_usdt(ob.get("bid_wall_px", 0))}</b></span>'
+                    f'<span>最強売壁:<b style="color:#f59e0b;">{fmt_usdt(ob.get("ask_wall_px", 0))}</b></span>'
+                )
+            if drv.get("valid"):
+                fr_v = float(drv.get("funding_rate_pct", 0.0))
+                oi_m = float(drv.get("oi_usd", 0.0)) / 1e6
+                extra_strips.append(
+                    f'<span>FR:<b style="color:{"#6ee7b7" if fr_v < 0 else "#fde047"};">{fr_v:+.4f}%</b></span>'
+                    f'<span>OI:<b>${oi_m:,.1f}M</b></span>'
+                )
+            strip_html = f'<div class="card-mtf-strip">{"".join(extra_strips)}</div>' if extra_strips else ""
+
+            st.markdown(
+                f'<div class="rank-card" style="border-left-color:{lit.get("phase_col", "#10b981")};">'
+                f'<div class="card-top-meta">'
+                f'<div>'
+                f'<span class="pill-badge" style="background:rgba(16,185,129,0.2);border-color:#34d399;color:#a7f3d0;font-weight:900;">{html.escape(lit.get("age_badge", "-"))}</span>'
+                f'<span class="pill-badge" style="color:#7dd3fc;">{html.escape(lit.get("exchanges_label", "OKX Spot"))}</span>'
+                f'<span class="pill-badge" style="color:{lit.get("phase_col", "#cbd5e1")};font-weight:800;">{html.escape(lit.get("phase_lbl", ""))}</span>'
+                f'</div>'
+                f'<span style="font-size:9.8px;color:#94a3b8;font-family:\'JetBrains Mono\',monospace;">上場: {html.escape(lit.get("list_jst", "-"))} JST</span>'
+                f'</div>'
+                f'<div style="display:flex;justify-content:space-between;align-items:baseline;gap:6px;flex-wrap:wrap;">'
+                f'<div style="font-size:15.5px;font-weight:900;color:#f8fafc;font-family:\'JetBrains Mono\',monospace;">{html.escape(lsym)}/USDT '
+                f'<span style="font-size:11.5px;color:#fde047;font-weight:700;">{fmt_usdt(c_px)} ({fmt_jpy(c_px, usdjpy)})</span></div>'
+                f'<div style="font-size:11.5px;font-weight:900;color:{dc_col};font-family:\'JetBrains Mono\',monospace;">24h: {chg_24:+.2f}%</div>'
+                f'</div>'
+                f'<div class="card-action-grid">'
+                f'<div class="card-action-cell"><div class="card-action-lbl">現在値 (USDT/円)</div><div class="card-action-val" style="color:#f8fafc;">{fmt_usdt(c_px)}</div></div>'
+                f'<div class="card-action-cell"><div class="card-action-lbl">上場初値 ＆ 初値比</div><div class="card-action-val" style="color:{s_col};">{init_disp}</div></div>'
+                f'<div class="card-action-cell"><div class="card-action-lbl">上場来ATH ＆ 下落率</div><div class="card-action-val" style="color:#38bdf8;">{ath_disp}</div></div>'
+                f'<div class="card-action-cell"><div class="card-action-lbl">24h出来高</div><div class="card-action-val" style="color:#fde047;">${vol_u / 1e6:,.2f}M</div></div>'
+                f'</div>'
+                f'{strip_html}'
+                f'</div>',
+                unsafe_allow_html=True
+            )
+
+            st.markdown('<div class="ieo-action-dock-marker"></div>', unsafe_allow_html=True)
+            ic1, ic2, ic3 = st.columns(3)
+            with ic1:
+                if st.button("📊 詳細診断", key=f"ieo_foc_{l_idx}_{lsym}", use_container_width=True, type="primary"):
+                    _navigate_to_crypto_focus(
+                        lsym, investment_style, usdjpy,
+                        total_capital_jpy, risk_tolerance_pct, ac_b, all_crypto_raw
+                    )
+            with ic2:
+                if st.button("🔥 DEEP DIVE", key=f"ieo_dd_{l_idx}_{lsym}", use_container_width=True):
+                    st.session_state["dd_target_symbol"] = lsym
+                    st.session_state["dd_target_style"] = get_style_spec(investment_style)["pfx"]
+                    st.session_state["navigation_page"] = "DEEP_DIVE"
+                    st.session_state["scroll_top_trig"] = int(time.time() * 1000)
+                    st.rerun()
+            with ic3:
+                wl = st.session_state["watchlist"]
+                w_lbl = "✅ 監視中" if lsym in wl else "⭐ 監視シート登録"
+                if st.button(w_lbl, key=f"ieo_wl_{l_idx}_{lsym}", use_container_width=True):
+                    if lsym in wl:
+                        del wl[lsym]
+                        save_watchlist(cu_active, wl)
+                        st.rerun()
+                    else:
+                        with st.spinner(f"📡 {lsym}/USDT を解析して監視シートへ登録中..."):
+                            analyzed = fetch_focused_crypto_detail(
+                                lsym, investment_style, usdjpy,
+                                float(total_capital_jpy), float(risk_tolerance_pct),
+                                tuple(sorted(list(ac_b)))
+                            )
+                        if analyzed:
+                            wl[lsym] = analyzed
+                            save_watchlist(cu_active, wl)
+                            st.toast(f"✅ {lsym}/USDT を監視シートへ登録しました")
+                            st.rerun()
+                        else:
+                            st.warning(f"⚠️ `{lsym}` はローソク足データ不足のため監視シートへ登録できませんでした。")
+
+    # ---------------------------------------------------------------------
+    # セクション③：🚀 取引所公式 IEO・Launchpool・新規上場アナウンス速報
+    # ---------------------------------------------------------------------
+    st.markdown(
+        '<div class="ieo-sec-header" style="border-left-color:#38bdf8;">'
+        '<span style="font-size:12.5px;font-weight:900;color:#7dd3fc;">🚀 ③ 取引所公式 IEO・Launchpool・新規上場アナウンス速報</span>'
+        '<span style="font-size:10px;color:#94a3b8;font-family:\'JetBrains Mono\',monospace;">Bybit Official Announcements API</span>'
+        '</div>',
+        unsafe_allow_html=True
+    )
+
+    ann_cats = ["すべて", "🚀 Launchpool / IEO", "⏳ Pre-Market上場前", "🆕 現物新規上場", "⚡ 先物新規上場"]
+    if hasattr(st, "pills"):
+        sel_ann_cat = st.pills("公式アナウンスカテゴリ", ann_cats, default="すべて", selection_mode="single", key="ieo_ann_cat_pills", label_visibility="collapsed") or "すべて"
+    else:
+        sel_ann_cat = st.radio("公式アナウンスカテゴリ", ann_cats, index=0, horizontal=True, key="ieo_ann_cat_radio", label_visibility="collapsed")
+
+    filtered_anns = ipo_anns if sel_ann_cat == "すべて" else [a for a in ipo_anns if a.get("category") == sel_ann_cat]
+    if not filtered_anns:
+        st.info("該当カテゴリの取引所公式アナウンスは現在ありません。")
+    else:
+        for a_idx, ait in enumerate(filtered_anns):
+            acol = ait.get("color", "#38bdf8")
+            aticker = str(ait.get("ticker") or "").strip()
+            tags_html = "".join(f'<span class="pill-badge" style="color:#94a3b8;">#{html.escape(t)}</span>' for t in (ait.get("tags") or []))
+            t_badge = f'<span class="pill-badge" style="background:rgba(56,189,248,0.2);border-color:#38bdf8;color:#7dd3fc;font-weight:900;">${html.escape(aticker)}</span>' if aticker else ""
+            desc_s = html.escape(ait.get("desc", ""))
+            desc_html = f'<div style="font-size:11px;color:#cbd5e1;margin-top:4px;line-height:1.5;">{desc_s}</div>' if desc_s else ""
+
+            st.markdown(
+                f'<div class="rank-card" style="border-left-color:{acol};">'
+                f'<div class="card-top-meta">'
+                f'<div>'
+                f'<span class="pill-badge" style="border-color:{acol};color:{acol};font-weight:900;">{html.escape(ait.get("category", ""))}</span>'
+                f'{t_badge}{tags_html}'
+                f'</div>'
+                f'<span style="font-size:9.8px;color:#94a3b8;font-family:\'JetBrains Mono\',monospace;">{html.escape(ait.get("source", ""))} ｜ {html.escape(ait.get("pub_jst", "-"))} ({html.escape(ait.get("age_label", "-"))})</span>'
+                f'</div>'
+                f'<div style="font-size:13.5px;font-weight:800;margin-top:3px;line-height:1.45;">'
+                f'<a href="{html.escape(ait.get("url", "#"))}" target="_blank" style="color:#f8fafc;text-decoration:none;">{html.escape(ait.get("title", ""))} ↗</a>'
+                f'</div>'
+                f'{desc_html}'
+                f'</div>',
+                unsafe_allow_html=True
+            )
+
+            if aticker:
+                st.markdown('<div class="ieo-ann-dock-marker"></div>', unsafe_allow_html=True)
+                ac1, ac2 = st.columns(2)
+                with ac1:
+                    if st.button(f"📊 {aticker} ティッカー診断", key=f"ann_foc_{a_idx}_{aticker}", use_container_width=True):
+                        _navigate_to_crypto_focus(
+                            aticker, investment_style, usdjpy,
+                            total_capital_jpy, risk_tolerance_pct, ac_b, all_crypto_raw
+                        )
+                with ac2:
+                    if st.button(f"🔥 {aticker} DEEP DIVE", key=f"ann_dd_{a_idx}_{aticker}", use_container_width=True):
+                        st.session_state["dd_target_symbol"] = aticker
+                        st.session_state["dd_target_style"] = get_style_spec(investment_style)["pfx"]
+                        st.session_state["navigation_page"] = "DEEP_DIVE"
+                        st.session_state["scroll_top_trig"] = int(time.time() * 1000)
+                        st.rerun()
+
+    # ---------------------------------------------------------------------
+    # セクション④：🇯🇵 国内取引所IEO ＆ グローバルIEO最新ニュース速報
+    # ---------------------------------------------------------------------
+    st.markdown(
+        '<div class="ieo-sec-header" style="border-left-color:#a855f7;">'
+        '<span style="font-size:12.5px;font-weight:900;color:#e9d5ff;">🇯🇵 ④ 国内取引所IEO ＆ グローバルIEO最新ニュース速報</span>'
+        '<span style="font-size:10px;color:#94a3b8;font-family:\'JetBrains Mono\',monospace;">Coincheck / bitFlyer / GMO / Binance / OKX</span>'
+        '</div>',
+        unsafe_allow_html=True
+    )
+
+    news_filters = ["すべて", "🇯🇵 国内IEO", "🌐 海外IEO"]
+    if hasattr(st, "pills"):
+        sel_nf = st.pills("IEOニュースフィルタ", news_filters, default="すべて", selection_mode="single", key="ieo_news_filter_pills", label_visibility="collapsed") or "すべて"
+    else:
+        sel_nf = st.radio("IEOニュースフィルタ", news_filters, index=0, horizontal=True, key="ieo_news_filter_radio", label_visibility="collapsed")
+
+    filtered_news = list(ieo_news)
+    if sel_nf == "🇯🇵 国内IEO":
+        filtered_news = [n for n in filtered_news if n.get("lang") == "JP"]
+    elif sel_nf == "🌐 海外IEO":
+        filtered_news = [n for n in filtered_news if n.get("lang") == "EN"]
+
+    if not filtered_news:
+        st.info("該当フィルタのIEO・新規上場ニュースは現在ありません。")
+    else:
+        for n_idx, nit in enumerate(filtered_news):
+            ncol = nit.get("color", "#38bdf8")
+            nticker = str(nit.get("ticker") or "").strip()
+            new_b = '<span class="pill-badge" style="background:rgba(239,68,68,0.24);border-color:#ef4444;color:#fecaca;font-weight:900;">NEW 24h</span>' if nit.get("is_recent") else ""
+            tk_b = f'<span class="pill-badge" style="color:#fde047;font-weight:800;">${html.escape(nticker)}</span>' if nticker else ""
+
+            st.markdown(
+                f'<div class="rank-card" style="border-left-color:{ncol};">'
+                f'<div class="card-top-meta">'
+                f'<div>'
+                f'<span class="pill-badge" style="border-color:{ncol};color:{ncol};font-weight:900;">{html.escape(nit.get("category", ""))}</span>'
+                f'{new_b}{tk_b}'
+                f'</div>'
+                f'<span style="font-size:9.8px;color:#94a3b8;font-family:\'JetBrains Mono\',monospace;">{html.escape(nit.get("source", ""))} ｜ {html.escape(nit.get("age_label", "-"))}</span>'
+                f'</div>'
+                f'<div style="font-size:13.5px;font-weight:800;margin-top:3px;line-height:1.45;">'
+                f'<a href="{html.escape(nit.get("link", "#"))}" target="_blank" style="color:#f8fafc;text-decoration:none;">{html.escape(nit.get("title", ""))} ↗</a>'
+                f'</div>'
+                f'</div>',
+                unsafe_allow_html=True
+            )
+
+            if nticker:
+                st.markdown('<div class="ieo-ann-dock-marker"></div>', unsafe_allow_html=True)
+                nc1, nc2 = st.columns(2)
+                with nc1:
+                    if st.button(f"📊 {nticker} ティッカー診断", key=f"nws_foc_{n_idx}_{nticker}", use_container_width=True):
+                        _navigate_to_crypto_focus(
+                            nticker, investment_style, usdjpy,
+                            total_capital_jpy, risk_tolerance_pct, ac_b, all_crypto_raw
+                        )
+                with nc2:
+                    if st.button(f"🔥 {nticker} DEEP DIVE", key=f"nws_dd_{n_idx}_{nticker}", use_container_width=True):
+                        st.session_state["dd_target_symbol"] = nticker
+                        st.session_state["dd_target_style"] = get_style_spec(investment_style)["pfx"]
+                        st.session_state["navigation_page"] = "DEEP_DIVE"
+                        st.session_state["scroll_top_trig"] = int(time.time() * 1000)
+                        st.rerun()
+
+
+# =========================================================================
 # 6. 公式説明書ページ（クリプト用語＆アルゴリズム辞典 v4.5）
 # =========================================================================
 def render_crypto_manual_page():
@@ -2156,6 +2561,7 @@ if sec_pills:
 
 cats = [
     "🏆 総合TOP5",
+    "🆕 IEO・新規上場",
     "🔥 出来高＆モメンタムTOP10",
     "🏦 CLV資金フロー＆対BTC強気TOP10",
     "🚨 クリプト速報ニュース",
@@ -2177,6 +2583,15 @@ if sel_cat != prev_cat:
 if sel_cat == "🏆 総合TOP5":
     for idx, r in enumerate(all_crypto[:5], 1):
         render_crypto_card(r, usdjpy, rank=idx, kp="top5", btc_regime=btc_regime, api_saver_mode=api_saver_mode)
+elif sel_cat == "🆕 IEO・新規上場":
+    render_ieo_new_listings_tab(
+        usdjpy=usdjpy,
+        investment_style=investment_style,
+        total_capital_jpy=total_capital_jpy,
+        risk_tolerance_pct=risk_tolerance_pct,
+        ac_b=ac_b,
+        all_crypto_raw=all_crypto_raw,
+    )
 elif sel_cat == "🔥 出来高＆モメンタムTOP10":
     for idx, r in enumerate(sorted(all_crypto, key=lambda x: x["rvol"] * 10 + x["diff"], reverse=True)[:10], 1):
         render_crypto_card(r, usdjpy, rank=idx, kp="mom", btc_regime=btc_regime, api_saver_mode=api_saver_mode)
