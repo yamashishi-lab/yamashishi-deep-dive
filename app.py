@@ -14,7 +14,7 @@ from core_crypto import (
     fetch_usdjpy_rate, fetch_fear_and_greed, fetch_all_derivatives_bulk,
     fetch_crypto_derivatives_metrics, fetch_orderbook_depth, compute_key_levels,
     inject_force_scroll_top_js,
-    fetch_crypto_5m_cached, fetch_crypto_1d_cached, fetch_crypto_1wk_cached,
+    fetch_crypto_5m_cached, fetch_crypto_15m_cached, fetch_crypto_1d_cached, fetch_crypto_1wk_cached,
     fetch_exchange_spot_tickers, fetch_crypto_news_feed,
     fetch_crypto_ipo_announcements, fetch_recent_crypto_listings, fetch_crypto_ieo_news_feed,
     load_symbol_intel, sync_lab_to_shared,
@@ -583,210 +583,692 @@ def _estimate_roundtrip_cost(genre: str, vol_24h_usdt: float = 0.0) -> float:
     return 0.0035
 
 
-def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str, style: str, usdjpy: float, qty: float, cost_rate: float = 0.0015) -> dict:
-    """スタイル適応型（短期5mアジアレンジ・VWAP押し目 / 中長期1d MA25押し目）完全リークフリー検証"""
+def _run_crypto_walk_forward(
+    df_5m: pd.DataFrame,
+    df_15m: pd.DataFrame,
+    df_1d: pd.DataFrame,
+    sym: str,
+    style: str,
+    usdjpy: float,
+    total_cap_jpy: float,
+    risk_pct: float,
+    cost_rate: float = 0.0015,
+    btc_5m: pd.DataFrame = None,
+    btc_15m: pd.DataFrame = None,
+    btc_1d: pd.DataFrame = None,
+    poc_1wk: float = 0.0,
+) -> dict:
+    """スタイル適応型（4スタイル完全分離・連続時系列・BTCレジーム同期・2段階DCA・動的ロット・ボラ連動スリッページ）リークフリー検証"""
+    spec = get_style_spec(style)
+    pfx = spec.get("pfx", "デイトレード")
+    tf_label_map = {
+        "スキャルピング": "5m×900本(連続4h上限)",
+        "デイトレード": "15m×600本(連続24h上限)",
+        "スイングトレード": "1d×180日(14日上限)",
+        "バイ＆ホールド": "1d×220日(60日上限)",
+    }
+    wf_tf_label = tf_label_map.get(pfx, "15m×600本(連続24h上限)")
+
     empty_res = {
         "win_count": 0, "lose_count": 0, "scratch_count": 0, "total_days": 0,
         "notrade_count": 0, "actual_win_rate": 0.0, "profit_factor": 0.0,
+        "pf_ex_best": 0.0, "sample_sufficient": False,
+        "wf_tf_label": wf_tf_label, "btc_guard_skips": 0, "best_session_label": "",
         "sqn": 0.0, "avg_r": 0.0, "max_dd_pct": 0.0, "total_profit_jpy": 0.0, "history_rows": []
     }
-    spec = get_style_spec(style)
-    pfx = spec.get("pfx", "デイトレード")
 
-    if pfx in ("スイングトレード", "バイ＆ホールド"):
-        if df_1d is None or df_1d.empty or len(df_1d) < 45:
+    s_norm = normalize_symbol(sym)
+    is_alt = (s_norm != "BTC")
+    risk_jpy = float(total_cap_jpy) * (float(risk_pct) / 100.0)
+    lot_mul = float(spec.get("lot_mul", 1.0))
+
+    maker_fee = cost_rate * 0.35
+    taker_fee = cost_rate * 0.50
+    entry_slip = cost_rate * 0.25
+
+    def _calc_qty_t(entry_p: float, sl_d: float) -> float:
+        rpu_jpy = max(sl_d * usdjpy, entry_p * usdjpy * 0.005)
+        raw_q = (risk_jpy / rpu_jpy) * lot_mul
+        max_q = float(total_cap_jpy) / max(entry_p * usdjpy, 1e-6)
+        return max(0.0001, min(raw_q, max_q))
+
+    def _compute_rsi_at(cl_arr: np.ndarray, idx: int, period: int = 14) -> float:
+        if idx < period + 1:
+            return 52.0
+        df_c = np.diff(cl_arr[idx - period:idx + 1])
+        up_m = float(np.mean(np.maximum(df_c, 0.0)))
+        dn_m = float(np.mean(np.maximum(-df_c, 0.0)))
+        return 100.0 - (100.0 / (1.0 + up_m / max(dn_m, 1e-12)))
+
+    def _compute_atr_at(hi_arr: np.ndarray, lo_arr: np.ndarray, cl_arr: np.ndarray, idx: int, period: int = 14) -> float:
+        st_i = max(1, idx - period + 1)
+        if st_i > idx:
+            return max(float(hi_arr[idx] - lo_arr[idx]), float(cl_arr[idx]) * 0.01)
+        h_s = hi_arr[st_i:idx + 1]
+        l_s = lo_arr[st_i:idx + 1]
+        pc_s = cl_arr[st_i - 1:idx]
+        tr = np.maximum(h_s - l_s, np.maximum(np.abs(h_s - pc_s), np.abs(l_s - pc_s)))
+        return max(float(np.mean(tr)), float(cl_arr[idx]) * 0.004)
+
+    def _build_btc_intraday_guard(btc_df: pd.DataFrame, bars_1h: int) -> tuple:
+        if not is_alt or btc_df is None or btc_df.empty or len(btc_df) < bars_1h + 2:
+            return None, None
+        b_sub = btc_df.sort_index()
+        b_ts = b_sub.index.asi8
+        bc = b_sub["Close"].values.astype(float)
+        bh = b_sub["High"].values.astype(float)
+        bl = b_sub["Low"].values.astype(float)
+        bv = np.maximum(b_sub["Volume"].values.astype(float), 1.0)
+        bd = b_sub.index.strftime("%Y-%m-%d").values
+
+        guard_flags = np.zeros(len(bc), dtype=bool)
+        cum_pv = 0.0
+        cum_v = 0.0
+        cur_d = ""
+        for k in range(len(bc)):
+            if bd[k] != cur_d:
+                cur_d = bd[k]
+                cum_pv = 0.0
+                cum_v = 0.0
+            typ_k = (bh[k] + bl[k] + bc[k]) / 3.0
+            cum_pv += typ_k * bv[k]
+            cum_v += bv[k]
+            vwap_k = cum_pv / max(cum_v, 1.0)
+            if k >= bars_1h:
+                ret_1h = (bc[k] - bc[k - bars_1h]) / max(bc[k - bars_1h], 1e-12) * 100.0
+                vwap_gap = (bc[k] - vwap_k) / max(vwap_k, 1e-12) * 100.0
+                if ret_1h <= -1.8 or vwap_gap <= -1.4:
+                    guard_flags[k] = True
+        return b_ts, guard_flags
+
+    def _build_btc_daily_guard(btc_df: pd.DataFrame) -> tuple:
+        if not is_alt or btc_df is None or btc_df.empty or len(btc_df) < 26:
+            return None, None
+        b_sub = btc_df.sort_index()
+        b_ts = b_sub.index.asi8
+        bc = b_sub["Close"].values.astype(float)
+        guard_flags = np.zeros(len(bc), dtype=bool)
+        for k in range(25, len(bc)):
+            ma25_k = float(np.mean(bc[k - 24:k + 1]))
+            ret_1d = (bc[k] - bc[k - 1]) / max(bc[k - 1], 1e-12) * 100.0
+            if bc[k] < ma25_k and ret_1d <= -4.0:
+                guard_flags[k] = True
+        return b_ts, guard_flags
+
+    def _is_btc_blocked(ts_i8: int, b_ts: np.ndarray, b_flags: np.ndarray) -> bool:
+        if b_ts is None or b_flags is None or len(b_ts) == 0:
+            return False
+        pos = int(np.searchsorted(b_ts, ts_i8, side="right")) - 1
+        if pos < 0:
+            return False
+        return bool(b_flags[pos])
+
+    def _jst_session_bucket(ts_utc: pd.Timestamp) -> str:
+        h_jst = (int(ts_utc.hour) + 9) % 24
+        if 9 <= h_jst < 15:
+            return "アジア"
+        if 15 <= h_jst < 22:
+            return "欧州"
+        if h_jst >= 22 or h_jst < 5:
+            return "NY"
+        return "早朝"
+
+    rows_out = []
+    btc_guard_skips = 0
+    cand_signals = 0
+    is_short_term = pfx in ("スキャルピング", "デイトレード")
+
+    # =====================================================================
+    # ① スキャルピング（5m足 × 最大900本・連続タイムストップ48本=4時間）
+    # =====================================================================
+    if pfx == "スキャルピング":
+        if df_5m is None or df_5m.empty or len(df_5m) < 80:
             return empty_res
-        sub_d = df_1d.tail(140).copy()
-        op = sub_d["Open"].values.astype(float)
-        hi = sub_d["High"].values.astype(float)
-        lo = sub_d["Low"].values.astype(float)
-        cl = sub_d["Close"].values.astype(float)
-        dts = sub_d.index.strftime("%Y-%m-%d").tolist()
-        max_hold = int(spec.get("max_hold_days", 10))
-        rows_out = []
-        idx = 26
-        while idx < len(cl) - 3:
-            ma25 = float(np.mean(cl[idx - 25:idx]))
-            ma5 = float(np.mean(cl[idx - 5:idx]))
-            prev_c = cl[idx - 1]
-            if prev_c >= ma25 * 0.99 and prev_c > op[idx - 1] and ma5 >= ma25 * 0.985:
-                entry_px = float(op[idx]) * (1.0 + cost_rate * 0.4)
-                entry_dt = dts[idx]
-                tr_arr = np.maximum(hi[idx - 14:idx] - lo[idx - 14:idx], np.abs(hi[idx - 14:idx] - cl[idx - 15:idx - 1]))
-                atr_v = max(float(np.mean(tr_arr)), entry_px * 0.02)
-                sl_dist = float(np.clip(atr_v * float(spec["atr_sl_mult"]), entry_px * spec["sl_min_pct"], entry_px * spec["sl_max_pct"]))
-                tp_dist = float(np.clip(sl_dist * 2.1, entry_px * spec["tp_min_pct"], entry_px * spec["tp_max_pct"]))
-                sl_px = entry_px - sl_dist
-                tp_px = entry_px + tp_dist
-                half_trig = entry_px + sl_dist
-                half_done = False
-                half_px = 0.0
-                exit_px = cl[min(idx + max_hold, len(cl) - 1)]
-                end_j = min(idx + max_hold, len(cl) - 1)
+        sub = df_5m.tail(900).sort_index()
+        op = sub["Open"].values.astype(float)
+        hi = sub["High"].values.astype(float)
+        lo = sub["Low"].values.astype(float)
+        cl = sub["Close"].values.astype(float)
+        vo = np.maximum(sub["Volume"].values.astype(float), 1.0)
+        ts_i8 = sub.index.asi8
+        dts_jst = (sub.index + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M").tolist()
+        d_utc = sub.index.strftime("%Y-%m-%d").values
 
-                for j in range(idx, end_j + 1):
-                    if lo[j] <= sl_px:
-                        sl_fill = sl_px * 0.999
-                        exit_px = (0.5 * half_px + 0.5 * sl_fill) if half_done else sl_fill
-                        end_j = j
-                        break
-                    if hi[j] >= tp_px:
-                        exit_px = (0.5 * half_px + 0.5 * tp_px) if half_done else tp_px
-                        end_j = j
-                        break
-                    if not half_done and hi[j] >= half_trig:
-                        half_done = True
-                        half_px = half_trig
-                        sl_px = max(sl_px, entry_px * (1.0 + cost_rate + 0.001))
+        vwap_arr = np.zeros(len(cl))
+        cum_pv, cum_v, cur_d = 0.0, 0.0, ""
+        for k in range(len(cl)):
+            if d_utc[k] != cur_d:
+                cur_d = d_utc[k]
+                cum_pv, cum_v = 0.0, 0.0
+            cum_pv += ((hi[k] + lo[k] + cl[k]) / 3.0) * vo[k]
+            cum_v += vo[k]
+            vwap_arr[k] = cum_pv / max(cum_v, 1.0)
 
-                net_ret = ((exit_px - entry_px) / entry_px) - cost_rate
-                r_mult = net_ret / max(sl_dist / entry_px, 0.008)
-                rcat = "WIN" if r_mult >= 0.20 else ("LOSE" if r_mult <= -0.20 else "SCRATCH")
-                if rcat == "WIN":
-                    outcome = f"⭕ 日足TP/利確完遂 ({r_mult:+.2f}R)"
-                elif rcat == "LOSE":
-                    outcome = f"🛡️ 日足SL撤退 ({r_mult:+.2f}R)"
-                else:
-                    outcome = f"⚖️ 半分利確後建値撤退 ({r_mult:+.2f}R)"
+        s_cl = pd.Series(cl)
+        ema9 = s_cl.ewm(span=9, adjust=False).mean().values
+        ema20 = s_cl.ewm(span=20, adjust=False).mean().values
+        b_ts, b_flags = _build_btc_intraday_guard(btc_5m, bars_1h=12)
 
-                prof_jpy = round(entry_px * qty * usdjpy * net_ret, 0)
-                rows_out.append({
-                    "date": entry_dt,
-                    "entry_hm": f"{end_j - idx + 1}d保有",
-                    "plan_short": f"{pfx[:4]}(MA25押目)",
-                    "entry_str": fmt_usdt(entry_px),
-                    "exit_str": fmt_usdt(exit_px),
-                    "outcome": outcome,
-                    "result_category": rcat,
-                    "return_pct": round(net_ret * 100.0, 2),
-                    "r_mult": round(r_mult, 2),
-                    "profit_jpy": prof_jpy,
-                })
-                idx = end_j + 1
-            else:
+        max_hold = 48
+        idx = 40
+        while idx < len(cl) - 2:
+            rvol_i = float(np.mean(vo[idx - 2:idx + 1])) / max(float(np.mean(vo[idx - 38:idx - 2])), 1.0)
+            rsi_i = _compute_rsi_at(cl, idx, 14)
+            sig = (
+                cl[idx] > vwap_arr[idx]
+                and ema9[idx] > ema20[idx]
+                and cl[idx] > op[idx]
+                and rvol_i >= 1.5
+                and 45.0 <= rsi_i <= 72.0
+            )
+            if not sig:
                 idx += 1
-        rows_out = list(reversed(rows_out))[-14:]
-    else:
-        if df_5m is None or df_5m.empty or len(df_5m) < 120:
-            return empty_res
-        tmp = df_5m.copy()
-        tmp["_d"] = tmp.index.strftime("%Y-%m-%d")
-        today_u = now_utc().strftime("%Y-%m-%d")
-        udates = [d for d in sorted(tmp["_d"].unique().tolist()) if d < today_u][-14:]
-        if len(udates) < 2:
-            return empty_res
-
-        rows_out = []
-        for d_str in reversed(udates):
-            sub = tmp[tmp["_d"] == d_str]
-            if len(sub) < 24:
                 continue
-            op = sub["Open"].values.astype(float)
-            hi = sub["High"].values.astype(float)
-            lo = sub["Low"].values.astype(float)
-            cl = sub["Close"].values.astype(float)
-            vo = np.maximum(sub["Volume"].values.astype(float), 1.0)
-            hms = sub.index.strftime("%H:%M").tolist()
 
-            init_n = min(24, max(12, len(hi) // 4))
-            asia_hi = float(np.max(hi[:init_n]))
-            typ = (hi + lo + cl) / 3.0
-            vwap_arr = np.cumsum(typ * vo) / np.cumsum(vo)
+            cand_signals += 1
+            if _is_btc_blocked(ts_i8[idx], b_ts, b_flags):
+                btc_guard_skips += 1
+                idx += 1
+                continue
 
-            entered = False
-            entry_px = 0.0
-            entry_hm = "-"
-            tp_px = 0.0
-            sl_px = 0.0
-            sl_dist = 0.0
+            ent_idx = idx + 1
+            entry_px = float(op[ent_idx]) * (1.0 + entry_slip)
+            atr_14 = _compute_atr_at(hi, lo, cl, idx, 14)
+            sl_dist = float(np.clip(atr_14 * 1.4, entry_px * 0.006, entry_px * 0.025))
+            tp_dist = sl_dist * 1.8
+            sl_px = entry_px - sl_dist
+            tp_px = entry_px + tp_dist
+            half_trig = entry_px + sl_dist
+            qty_t = _calc_qty_t(entry_px, sl_dist)
+
             half_done = False
             half_px = 0.0
-            net_ret = 0.0
-            r_mult = 0.0
-            exit_px = 0.0
-            outcome = "⚪ 条件未達・見送り (NO TRADE)"
-            rcat = "NOTRADE"
+            end_j = min(ent_idx + max_hold - 1, len(cl) - 1)
+            exit_px = float(cl[end_j]) * 0.9995
+            exit_fee = taker_fee
+            outcome = ""
 
-            for i in range(init_n, len(cl) - 1):
-                if not entered:
-                    if i >= 15:
-                        df_c = np.diff(cl[i - 14:i + 1])
-                        up_m = float(np.mean(np.maximum(df_c, 0.0)))
-                        dn_m = float(np.mean(np.maximum(-df_c, 0.0)))
-                        rsi_i = 100.0 - (100.0 / (1.0 + up_m / max(dn_m, 1e-12)))
-                    else:
-                        rsi_i = 55.0
-
-                    cond_brk = (cl[i] >= asia_hi and cl[i] > vwap_arr[i] and cl[i] > op[i] and rsi_i < 74.0)
-                    cond_dip = (lo[i] <= vwap_arr[i] * 1.002 and cl[i] > vwap_arr[i] and cl[i] > op[i] and 42.0 <= rsi_i <= 68.0)
-                    if cond_brk or cond_dip:
-                        entered = True
-                        entry_px = float(op[i + 1]) * (1.0 + cost_rate * 0.35)
-                        entry_hm = hms[i + 1]
-                        sl_dist = float(np.clip(entry_px * spec["sl_min_pct"] * 1.35, entry_px * spec["sl_min_pct"], entry_px * spec["sl_max_pct"]))
-                        tp_dist = sl_dist * float(spec.get("rr_mult", 2.0))
-                        sl_px = entry_px - sl_dist
-                        tp_px = entry_px + tp_dist
-                        half_trig = entry_px + sl_dist
-                    continue
-
-                if lo[i] <= sl_px:
-                    sl_fill = sl_px * 0.9995
+            for j in range(ent_idx, end_j + 1):
+                if lo[j] <= sl_px:
+                    bar_rng = (hi[j] - lo[j]) / max(op[j], 1e-12)
+                    sl_slip = min(0.015, 0.0005 + 0.15 * bar_rng)
+                    sl_fill = sl_px * (1.0 - sl_slip)
                     exit_px = (0.5 * half_px + 0.5 * sl_fill) if half_done else sl_fill
-                    net_ret = ((exit_px - entry_px) / entry_px) - cost_rate
-                    r_mult = net_ret / max(sl_dist / entry_px, 0.003)
-                    rcat = "WIN" if r_mult >= 0.15 else ("SCRATCH" if r_mult > -0.15 else "LOSE")
-                    outcome = f"{'⭕ 50%利確後建値撤退' if rcat != 'LOSE' else '🛡️ 逆指値損切'} ({r_mult:+.2f}R)"
+                    exit_fee = (0.5 * maker_fee + 0.5 * taker_fee) if half_done else taker_fee
+                    end_j = j
+                    outcome = "SL_HIT"
                     break
-                if hi[i] >= tp_px:
+                if hi[j] > tp_px:
                     exit_px = (0.5 * half_px + 0.5 * tp_px) if half_done else tp_px
-                    net_ret = ((exit_px - entry_px) / entry_px) - cost_rate
-                    r_mult = net_ret / max(sl_dist / entry_px, 0.003)
-                    rcat = "WIN"
-                    outcome = f"⭕ 目標TP到達完遂 (+{r_mult:.2f}R)"
+                    exit_fee = maker_fee
+                    end_j = j
+                    outcome = "TP_HIT"
                     break
-                if not half_done and hi[i] >= half_trig:
+                if not half_done and hi[j] > half_trig:
                     half_done = True
                     half_px = half_trig
-                    sl_px = max(sl_px, entry_px * (1.0 + cost_rate + 0.0005))
+                    sl_px = max(sl_px, entry_px * (1.0 + taker_fee + maker_fee + 0.0005))
 
-            if entered and rcat == "NOTRADE":
-                close_fill = float(cl[-1]) * 0.9995
+            if not outcome:
+                close_fill = float(cl[end_j]) * 0.9995
                 exit_px = (0.5 * half_px + 0.5 * close_fill) if half_done else close_fill
-                net_ret = ((exit_px - entry_px) / entry_px) - cost_rate
-                r_mult = net_ret / max(sl_dist / entry_px, 0.003)
-                rcat = "WIN" if r_mult >= 0.15 else ("LOSE" if r_mult <= -0.15 else "SCRATCH")
-                outcome = f"{'⭕ UTC引け利確' if rcat == 'WIN' else ('🛡️ UTC引け損切' if rcat == 'LOSE' else '⚖️ 建値撤退')} ({r_mult:+.2f}R)"
+                exit_fee = (0.5 * maker_fee + 0.5 * taker_fee) if half_done else taker_fee
+                outcome = "TIME_EXIT"
 
-            prof_jpy = 0.0 if rcat == "NOTRADE" else round(entry_px * qty * usdjpy * net_ret, 0)
+            net_ret = ((exit_px - entry_px) / entry_px) - (taker_fee + exit_fee)
+            r_mult = net_ret / max(sl_dist / entry_px, 0.003)
+            rcat = "WIN" if r_mult >= 0.15 else ("LOSE" if r_mult <= -0.15 else "SCRATCH")
+            if outcome == "TP_HIT":
+                out_lbl = f"⭕ 目標TP到達 (+{r_mult:.2f}R)"
+            elif outcome == "SL_HIT":
+                out_lbl = f"{'⭕ 半分利確後建値撤退' if rcat != 'LOSE' else '🛡️ ボラ逆指値SL'} ({r_mult:+.2f}R)"
+            else:
+                out_lbl = f"{'⭕ 4hタイム利確' if rcat == 'WIN' else ('🛡️ 4hタイム損切' if rcat == 'LOSE' else '⚖️ 4hタイム撤退')} ({r_mult:+.2f}R)"
+
+            prof_jpy = round(entry_px * qty_t * usdjpy * net_ret, 0)
             rows_out.append({
-                "date": d_str,
-                "entry_hm": entry_hm,
-                "plan_short": f"{pfx[:4]}(Asia/VWAP)",
-                "entry_str": fmt_usdt(entry_px) if rcat != "NOTRADE" else "待機",
-                "exit_str": fmt_usdt(exit_px) if rcat != "NOTRADE" else "未約定",
-                "outcome": outcome,
+                "date": dts_jst[ent_idx].split(" ")[0],
+                "entry_hm": f"{dts_jst[ent_idx].split(' ')[1]}({end_j - ent_idx + 1}本)",
+                "plan_short": "スキャル(5mモメンタム)",
+                "entry_str": fmt_usdt(entry_px),
+                "exit_str": fmt_usdt(exit_px),
+                "outcome": out_lbl,
+                "result_category": rcat,
+                "return_pct": round(net_ret * 100.0, 2),
+                "r_mult": round(r_mult, 2),
+                "profit_jpy": prof_jpy,
+                "_session": _jst_session_bucket(sub.index[ent_idx]),
+            })
+            idx = end_j + 1
+
+    # =====================================================================
+    # ② デイトレード（15m足 × 最大600本・連続24hタイムストップ・2段階DCA再現）
+    # =====================================================================
+    elif pfx == "デイトレード":
+        src_df = df_15m if (df_15m is not None and not df_15m.empty and len(df_15m) >= 60) else df_5m
+        if src_df is None or src_df.empty or len(src_df) < 60:
+            return empty_res
+        is_15m = (src_df is df_15m)
+        sub = src_df.tail(600 if is_15m else 900).sort_index()
+        op = sub["Open"].values.astype(float)
+        hi = sub["High"].values.astype(float)
+        lo = sub["Low"].values.astype(float)
+        cl = sub["Close"].values.astype(float)
+        vo = np.maximum(sub["Volume"].values.astype(float), 1.0)
+        ts_i8 = sub.index.asi8
+        dts_jst = (sub.index + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M").tolist()
+        d_utc = sub.index.strftime("%Y-%m-%d").values
+        h_utc = sub.index.hour.values
+
+        vwap_arr = np.zeros(len(cl))
+        asia_hi_arr = np.zeros(len(cl))
+        cum_pv, cum_v, cur_d = 0.0, 0.0, ""
+        day_asia_hi = 0.0
+        for k in range(len(cl)):
+            if d_utc[k] != cur_d:
+                cur_d = d_utc[k]
+                cum_pv, cum_v = 0.0, 0.0
+                day_asia_hi = hi[k]
+            if h_utc[k] < 6:
+                day_asia_hi = max(day_asia_hi, hi[k])
+            asia_hi_arr[k] = day_asia_hi
+            cum_pv += ((hi[k] + lo[k] + cl[k]) / 3.0) * vo[k]
+            cum_v += vo[k]
+            vwap_arr[k] = cum_pv / max(cum_v, 1.0)
+
+        b_ts, b_flags = _build_btc_intraday_guard(
+            btc_15m if (is_15m and btc_15m is not None and not btc_15m.empty) else btc_5m,
+            bars_1h=(4 if is_15m else 12)
+        )
+
+        max_hold = 96 if is_15m else 288
+        idx = 28
+        while idx < len(cl) - 2:
+            rsi_i = _compute_rsi_at(cl, idx, 14)
+            cond_brk = (cl[idx] >= asia_hi_arr[idx] and cl[idx] > vwap_arr[idx] and cl[idx] > op[idx] and rsi_i < 74.0)
+            cond_dip = (lo[idx] <= vwap_arr[idx] * 1.003 and cl[idx] > vwap_arr[idx] and cl[idx] > op[idx] and 42.0 <= rsi_i <= 68.0)
+            if not (cond_brk or cond_dip):
+                idx += 1
+                continue
+
+            cand_signals += 1
+            if _is_btc_blocked(ts_i8[idx], b_ts, b_flags):
+                btc_guard_skips += 1
+                idx += 1
+                continue
+
+            ent_idx = idx + 1
+            dca1_px = float(op[ent_idx]) * (1.0 + entry_slip)
+            atr_20 = _compute_atr_at(hi, lo, cl, idx, 20)
+            sl_dist = float(np.clip(atr_20 * 1.6, dca1_px * 0.010, dca1_px * 0.038))
+            tp_dist = sl_dist * 2.0
+            sl_px = dca1_px - sl_dist
+            tp_px = dca1_px + tp_dist
+            dca2_px = max(dca1_px - sl_dist * 0.55, sl_px * 1.005)
+            qty_t = _calc_qty_t(dca1_px, sl_dist)
+
+            dca2_filled = False
+            avg_entry = dca1_px
+            pos_ratio = 0.5
+            half_trig = avg_entry + sl_dist
+            half_done = False
+            half_px = 0.0
+            end_j = min(ent_idx + max_hold - 1, len(cl) - 1)
+            exit_px = float(cl[end_j]) * 0.9995
+            outcome = ""
+
+            for j in range(ent_idx, end_j + 1):
+                # 1. 保守的判定：同一足でSL貫通時はDCA約定より先にSL優先処理
+                if lo[j] <= sl_px:
+                    bar_rng = (hi[j] - lo[j]) / max(op[j], 1e-12)
+                    sl_slip = min(0.015, 0.0005 + 0.15 * bar_rng)
+                    sl_fill = sl_px * (1.0 - sl_slip)
+                    exit_px = (0.5 * half_px + 0.5 * sl_fill) if half_done else sl_fill
+                    end_j = j
+                    outcome = "SL_HIT"
+                    break
+
+                # 2. 2回目DCA指値約定（完全貫通のみ・同値タッチ未約定）
+                if (not dca2_filled) and lo[j] < dca2_px and lo[j] > sl_px:
+                    dca2_filled = True
+                    avg_entry = (dca1_px + dca2_px) * 0.5
+                    pos_ratio = 1.0
+                    half_trig = avg_entry + (avg_entry - sl_px)
+
+                # 3. TP指値到達
+                if hi[j] > tp_px:
+                    exit_px = (0.5 * half_px + 0.5 * tp_px) if half_done else tp_px
+                    end_j = j
+                    outcome = "TP_HIT"
+                    break
+
+                # 4. +1.0R 半分利確＋建値ロック
+                if (not half_done) and hi[j] > half_trig:
+                    half_done = True
+                    half_px = half_trig
+                    sl_px = max(sl_px, avg_entry * (1.0 + taker_fee + maker_fee + 0.0005))
+
+            if not outcome:
+                close_fill = float(cl[end_j]) * 0.9995
+                exit_px = (0.5 * half_px + 0.5 * close_fill) if half_done else close_fill
+                outcome = "TIME_EXIT"
+
+            entry_fee_avg = (0.5 * taker_fee + 0.5 * maker_fee) if dca2_filled else taker_fee
+            exit_fee_avg = maker_fee if outcome == "TP_HIT" else ((0.5 * maker_fee + 0.5 * taker_fee) if half_done else taker_fee)
+            net_ret = ((exit_px - avg_entry) / avg_entry) - (entry_fee_avg + exit_fee_avg)
+            r_mult = net_ret / max(sl_dist / avg_entry, 0.004)
+            rcat = "WIN" if r_mult >= 0.15 else ("LOSE" if r_mult <= -0.15 else "SCRATCH")
+            dca_tag = "2段DCA" if dca2_filled else "1段約定"
+            if outcome == "TP_HIT":
+                out_lbl = f"⭕ TP到達[{dca_tag}] (+{r_mult:.2f}R)"
+            elif outcome == "SL_HIT":
+                out_lbl = f"{'⭕ 半分利確後建値撤退' if rcat != 'LOSE' else '🛡️ ボラ逆指値SL'}[{dca_tag}] ({r_mult:+.2f}R)"
+            else:
+                out_lbl = f"{'⭕ 24hタイム利確' if rcat == 'WIN' else ('🛡️ 24hタイム損切' if rcat == 'LOSE' else '⚖️ 24hタイム撤退')}[{dca_tag}] ({r_mult:+.2f}R)"
+
+            prof_jpy = round(avg_entry * (qty_t * pos_ratio) * usdjpy * net_ret, 0)
+            rows_out.append({
+                "date": dts_jst[ent_idx].split(" ")[0],
+                "entry_hm": f"{dts_jst[ent_idx].split(' ')[1]}({dca_tag})",
+                "plan_short": "デイトレ(Asia/VWAP)",
+                "entry_str": fmt_usdt(avg_entry),
+                "exit_str": fmt_usdt(exit_px),
+                "outcome": out_lbl,
+                "result_category": rcat,
+                "return_pct": round(net_ret * 100.0, 2),
+                "r_mult": round(r_mult, 2),
+                "profit_jpy": prof_jpy,
+                "_session": _jst_session_bucket(sub.index[ent_idx]),
+            })
+            idx = end_j + 1
+
+    # =====================================================================
+    # ③ スイングトレード（1d足 × 直近180日・MA25上向き押し目・MA10トレール・最大14日）
+    # =====================================================================
+    elif pfx == "スイングトレード":
+        if df_1d is None or df_1d.empty or len(df_1d) < 40:
+            return empty_res
+        sub = df_1d.tail(180).sort_index()
+        op = sub["Open"].values.astype(float)
+        hi = sub["High"].values.astype(float)
+        lo = sub["Low"].values.astype(float)
+        cl = sub["Close"].values.astype(float)
+        ts_i8 = sub.index.asi8
+        dts = sub.index.strftime("%Y-%m-%d").tolist()
+
+        b_ts, b_flags = _build_btc_daily_guard(btc_1d)
+        max_hold = 14
+        idx = 30
+        while idx < len(cl) - 2:
+            ma25_i = float(np.mean(cl[idx - 24:idx + 1]))
+            ma25_prev5 = float(np.mean(cl[idx - 29:idx - 4]))
+            rsi_i = _compute_rsi_at(cl, idx, 14)
+            sig = (
+                cl[idx] >= ma25_i * 0.99
+                and ma25_i >= ma25_prev5
+                and cl[idx] > op[idx]
+                and 40.0 <= rsi_i <= 65.0
+            )
+            if not sig:
+                idx += 1
+                continue
+
+            cand_signals += 1
+            if _is_btc_blocked(ts_i8[idx], b_ts, b_flags):
+                btc_guard_skips += 1
+                idx += 1
+                continue
+
+            ent_idx = idx + 1
+            dca1_px = float(op[ent_idx]) * (1.0 + entry_slip)
+            atr_14 = _compute_atr_at(hi, lo, cl, idx, 14)
+            sl_dist = float(np.clip(atr_14 * 1.5, dca1_px * 0.040, dca1_px * 0.095))
+            tp_dist = float(np.clip(sl_dist * 2.6, dca1_px * 0.080, dca1_px * 0.250))
+            sl_px = dca1_px - sl_dist
+            tp_px = dca1_px + tp_dist
+            dca2_px = max(dca1_px - sl_dist * 0.50, sl_px * 1.008)
+            qty_t = _calc_qty_t(dca1_px, sl_dist)
+
+            dca2_filled = False
+            avg_entry = dca1_px
+            pos_ratio = 0.5
+            half_trig = avg_entry + sl_dist
+            half_done = False
+            half_px = 0.0
+            end_j = min(ent_idx + max_hold - 1, len(cl) - 1)
+            exit_px = float(cl[end_j]) * 0.9995
+            outcome = ""
+
+            for j in range(ent_idx, end_j + 1):
+                if lo[j] <= sl_px:
+                    bar_rng = (hi[j] - lo[j]) / max(op[j], 1e-12)
+                    sl_slip = min(0.015, 0.0005 + 0.15 * bar_rng)
+                    sl_fill = sl_px * (1.0 - sl_slip)
+                    exit_px = (0.5 * half_px + 0.5 * sl_fill) if half_done else sl_fill
+                    end_j = j
+                    outcome = "SL_HIT"
+                    break
+
+                if (not dca2_filled) and lo[j] < dca2_px and lo[j] > sl_px:
+                    dca2_filled = True
+                    avg_entry = (dca1_px + dca2_px) * 0.5
+                    pos_ratio = 1.0
+                    half_trig = avg_entry + (avg_entry - sl_px)
+
+                if hi[j] > tp_px:
+                    exit_px = (0.5 * half_px + 0.5 * tp_px) if half_done else tp_px
+                    end_j = j
+                    outcome = "TP_HIT"
+                    break
+
+                if (not half_done) and hi[j] > half_trig:
+                    half_done = True
+                    half_px = half_trig
+                    sl_px = max(sl_px, avg_entry * (1.0 + taker_fee + maker_fee + 0.001))
+
+                if half_done and j >= 10:
+                    ma10_j = float(np.mean(cl[j - 9:j + 1]))
+                    if cl[j] < ma10_j * 0.992:
+                        trail_fill = float(cl[j]) * 0.9995
+                        exit_px = 0.5 * half_px + 0.5 * trail_fill
+                        end_j = j
+                        outcome = "TRAIL_EXIT"
+                        break
+
+            if not outcome:
+                close_fill = float(cl[end_j]) * 0.9995
+                exit_px = (0.5 * half_px + 0.5 * close_fill) if half_done else close_fill
+                outcome = "TIME_EXIT"
+
+            entry_fee_avg = (0.5 * taker_fee + 0.5 * maker_fee) if dca2_filled else taker_fee
+            exit_fee_avg = maker_fee if outcome == "TP_HIT" else ((0.5 * maker_fee + 0.5 * taker_fee) if half_done else taker_fee)
+            net_ret = ((exit_px - avg_entry) / avg_entry) - (entry_fee_avg + exit_fee_avg)
+            r_mult = net_ret / max(sl_dist / avg_entry, 0.01)
+            rcat = "WIN" if r_mult >= 0.20 else ("LOSE" if r_mult <= -0.20 else "SCRATCH")
+            dca_tag = "2段DCA" if dca2_filled else "1段約定"
+            if outcome == "TP_HIT":
+                out_lbl = f"⭕ 日足TP完遂[{dca_tag}] (+{r_mult:.2f}R)"
+            elif outcome == "TRAIL_EXIT":
+                out_lbl = f"⭕ MA10トレール利確[{dca_tag}] (+{r_mult:.2f}R)"
+            elif outcome == "SL_HIT":
+                out_lbl = f"{'⭕ 半分利確後建値撤退' if rcat != 'LOSE' else '🛡️ 日足ボラSL'}[{dca_tag}] ({r_mult:+.2f}R)"
+            else:
+                out_lbl = f"{'⭕ 14日満期利確' if rcat == 'WIN' else ('🛡️ 14日満期損切' if rcat == 'LOSE' else '⚖️ 14日満期撤退')}[{dca_tag}] ({r_mult:+.2f}R)"
+
+            prof_jpy = round(avg_entry * (qty_t * pos_ratio) * usdjpy * net_ret, 0)
+            rows_out.append({
+                "date": dts[ent_idx],
+                "entry_hm": f"{end_j - ent_idx + 1}d保有({dca_tag})",
+                "plan_short": "スイング(MA25押目)",
+                "entry_str": fmt_usdt(avg_entry),
+                "exit_str": fmt_usdt(exit_px),
+                "outcome": out_lbl,
                 "result_category": rcat,
                 "return_pct": round(net_ret * 100.0, 2),
                 "r_mult": round(r_mult, 2),
                 "profit_jpy": prof_jpy,
             })
+            idx = end_j + 1
 
-    traded = [r for r in rows_out if r["result_category"] != "NOTRADE"]
+    # =====================================================================
+    # ④ バイ＆ホールド（1d足 × 直近220日 ＋ 週足POC/MA75/MA200サポート・+2R原資回収・最大60日）
+    # =====================================================================
+    else:
+        if df_1d is None or df_1d.empty or len(df_1d) < 55:
+            return empty_res
+        sub = df_1d.tail(220).sort_index()
+        op = sub["Open"].values.astype(float)
+        hi = sub["High"].values.astype(float)
+        lo = sub["Low"].values.astype(float)
+        cl = sub["Close"].values.astype(float)
+        ts_i8 = sub.index.asi8
+        dts = sub.index.strftime("%Y-%m-%d").tolist()
+
+        b_ts, b_flags = _build_btc_daily_guard(btc_1d)
+        max_hold = 60
+        idx = 50
+        while idx < len(cl) - 2:
+            ma75_i = float(np.mean(cl[max(0, idx - 74):idx + 1]))
+            ma200_i = float(np.mean(cl[max(0, idx - 199):idx + 1]))
+            rsi_i = _compute_rsi_at(cl, idx, 14)
+
+            near_ma75 = (cl[idx] >= ma75_i * 0.96 and lo[idx] <= ma75_i * 1.04)
+            near_ma200 = (cl[idx] >= ma200_i * 0.97 and lo[idx] <= ma200_i * 1.04)
+            near_poc = (poc_1wk > 0 and abs(cl[idx] - poc_1wk) / poc_1wk <= 0.05)
+
+            sig = (near_ma75 or near_ma200 or near_poc) and cl[idx] > op[idx] and rsi_i <= 60.0
+            if not sig:
+                idx += 1
+                continue
+
+            cand_signals += 1
+            if _is_btc_blocked(ts_i8[idx], b_ts, b_flags):
+                btc_guard_skips += 1
+                idx += 1
+                continue
+
+            ent_idx = idx + 1
+            dca1_px = float(op[ent_idx]) * (1.0 + entry_slip)
+            atr_14 = _compute_atr_at(hi, lo, cl, idx, 14)
+            sl_dist = float(np.clip(atr_14 * 2.4, dca1_px * 0.080, dca1_px * 0.180))
+            tp_dist = float(np.clip(sl_dist * 3.5, dca1_px * 0.160, dca1_px * 0.450))
+            sl_px = dca1_px - sl_dist
+            tp_px = dca1_px + tp_dist
+            dca2_px = max(dca1_px - sl_dist * 0.50, sl_px * 1.01)
+            qty_t = _calc_qty_t(dca1_px, sl_dist)
+
+            dca2_filled = False
+            avg_entry = dca1_px
+            pos_ratio = 0.5
+            half_trig = avg_entry + sl_dist * 2.0  # +2.0Rで原資回収（半分利確）
+            half_done = False
+            half_px = 0.0
+            end_j = min(ent_idx + max_hold - 1, len(cl) - 1)
+            exit_px = float(cl[end_j]) * 0.9995
+            outcome = ""
+
+            for j in range(ent_idx, end_j + 1):
+                if lo[j] <= sl_px:
+                    bar_rng = (hi[j] - lo[j]) / max(op[j], 1e-12)
+                    sl_slip = min(0.015, 0.0005 + 0.15 * bar_rng)
+                    sl_fill = sl_px * (1.0 - sl_slip)
+                    exit_px = (0.5 * half_px + 0.5 * sl_fill) if half_done else sl_fill
+                    end_j = j
+                    outcome = "SL_HIT"
+                    break
+
+                if (not dca2_filled) and lo[j] < dca2_px and lo[j] > sl_px:
+                    dca2_filled = True
+                    avg_entry = (dca1_px + dca2_px) * 0.5
+                    pos_ratio = 1.0
+                    half_trig = avg_entry + (avg_entry - sl_px) * 2.0
+
+                if hi[j] > tp_px:
+                    exit_px = (0.5 * half_px + 0.5 * tp_px) if half_done else tp_px
+                    end_j = j
+                    outcome = "TP_HIT"
+                    break
+
+                if (not half_done) and hi[j] > half_trig:
+                    half_done = True
+                    half_px = half_trig
+                    sl_px = max(sl_px, avg_entry * (1.0 + taker_fee + maker_fee + 0.0015))
+
+                if half_done and j >= 25:
+                    ma75_j = float(np.mean(cl[max(0, j - 74):j + 1]))
+                    if cl[j] < ma75_j * 0.985:
+                        trail_fill = float(cl[j]) * 0.9995
+                        exit_px = 0.5 * half_px + 0.5 * trail_fill
+                        end_j = j
+                        outcome = "TRAIL_EXIT"
+                        break
+
+            if not outcome:
+                close_fill = float(cl[end_j]) * 0.9995
+                exit_px = (0.5 * half_px + 0.5 * close_fill) if half_done else close_fill
+                outcome = "TIME_EXIT"
+
+            entry_fee_avg = (0.5 * taker_fee + 0.5 * maker_fee) if dca2_filled else taker_fee
+            exit_fee_avg = maker_fee if outcome == "TP_HIT" else ((0.5 * maker_fee + 0.5 * taker_fee) if half_done else taker_fee)
+            net_ret = ((exit_px - avg_entry) / avg_entry) - (entry_fee_avg + exit_fee_avg)
+            r_mult = net_ret / max(sl_dist / avg_entry, 0.02)
+            rcat = "WIN" if r_mult >= 0.20 else ("LOSE" if r_mult <= -0.20 else "SCRATCH")
+            dca_tag = "2段積立" if dca2_filled else "1段積立"
+            if outcome == "TP_HIT":
+                out_lbl = f"⭕ 長期TP完遂[{dca_tag}] (+{r_mult:.2f}R)"
+            elif outcome == "TRAIL_EXIT":
+                out_lbl = f"⭕ MA75トレール利確[{dca_tag}] (+{r_mult:.2f}R)"
+            elif outcome == "SL_HIT":
+                out_lbl = f"{'⭕ +2R原資回収後撤退' if rcat != 'LOSE' else '🛡️ 長期防衛SL'}[{dca_tag}] ({r_mult:+.2f}R)"
+            else:
+                out_lbl = f"{'⭕ 60日満期利確' if rcat == 'WIN' else ('🛡️ 60日満期損切' if rcat == 'LOSE' else '⚖️ 60日満期撤退')}[{dca_tag}] ({r_mult:+.2f}R)"
+
+            prof_jpy = round(avg_entry * (qty_t * pos_ratio) * usdjpy * net_ret, 0)
+            rows_out.append({
+                "date": dts[ent_idx],
+                "entry_hm": f"{end_j - ent_idx + 1}d保有({dca_tag})",
+                "plan_short": "バイ＆ホールド(支持帯)",
+                "entry_str": fmt_usdt(avg_entry),
+                "exit_str": fmt_usdt(exit_px),
+                "outcome": out_lbl,
+                "result_category": rcat,
+                "return_pct": round(net_ret * 100.0, 2),
+                "r_mult": round(r_mult, 2),
+                "profit_jpy": prof_jpy,
+            })
+            idx = end_j + 1
+
+    # =====================================================================
+    # 統計集計・ノイズ耐性指標・セッション別勝率
+    # =====================================================================
+    traded = list(rows_out)
     wins = sum(1 for r in traded if r["result_category"] == "WIN")
     loses = sum(1 for r in traded if r["result_category"] == "LOSE")
     scratches = sum(1 for r in traded if r["result_category"] == "SCRATCH")
     decisive = wins + loses
     wr = round((wins / decisive) * 100.0, 1) if decisive > 0 else 0.0
-    gp = sum(r["profit_jpy"] for r in traded if r["profit_jpy"] > 0)
-    gl = abs(sum(r["profit_jpy"] for r in traded if r["profit_jpy"] < 0))
-    pf = round(gp / gl, 2) if gl > 0 else (99.0 if gp > 0 else 0.0)
+
+    win_profs = [r["profit_jpy"] for r in traded if r["profit_jpy"] > 0]
+    lose_profs = [abs(r["profit_jpy"]) for r in traded if r["profit_jpy"] < 0]
+    gp = sum(win_profs)
+    gl = sum(lose_profs)
+    pf = min(round(gp / gl, 2), 10.0) if gl > 0 else (10.0 if gp > 0 else 0.0)
+
+    if len(win_profs) >= 2:
+        gp_ex_best = gp - max(win_profs)
+        pf_ex_best = min(round(gp_ex_best / gl, 2), 10.0) if gl > 0 else (10.0 if gp_ex_best > 0 else 0.0)
+    else:
+        pf_ex_best = 0.0
+
+    min_samples = 3 if pfx == "バイ＆ホールド" else 5
+    sample_sufficient = bool(len(traded) >= min_samples)
+
     r_list = [r["r_mult"] for r in traded]
     avg_r = round(float(np.mean(r_list)), 2) if r_list else 0.0
     sqn = round(float(np.sqrt(len(r_list)) * (np.mean(r_list) / max(np.std(r_list), 1e-4))), 2) if len(r_list) >= 3 else 0.0
 
     cum_ret, peak_ret, max_dd = 0.0, 0.0, 0.0
-    for tr in reversed(traded):
+    for tr in traded:
         cum_ret += float(tr["return_pct"])
         if cum_ret > peak_ret:
             peak_ret = cum_ret
@@ -794,19 +1276,47 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
         if dd > max_dd:
             max_dd = dd
 
+    best_session_label = ""
+    if is_short_term and traded:
+        sess_map = {}
+        for tr in traded:
+            sb = tr.get("_session", "")
+            if not sb:
+                continue
+            d_s = sess_map.setdefault(sb, {"w": 0, "tot": 0})
+            if tr["result_category"] in ("WIN", "LOSE"):
+                d_s["tot"] += 1
+                if tr["result_category"] == "WIN":
+                    d_s["w"] += 1
+        valid_sess = [(k, v["w"], v["tot"], (v["w"] / v["tot"]) * 100.0) for k, v in sess_map.items() if v["tot"] >= 2]
+        if valid_sess:
+            valid_sess.sort(key=lambda x: (x[3], x[2]), reverse=True)
+            top_s = valid_sess[0]
+            best_session_label = f"{top_s[0]}時間 {top_s[3]:.1f}% ({top_s[1]}/{top_s[2]})"
+
+    display_rows = []
+    for r in reversed(rows_out[-14:]):
+        clean_r = {k: v for k, v in r.items() if not k.startswith("_")}
+        display_rows.append(clean_r)
+
     return {
         "win_count": wins,
         "lose_count": loses,
         "scratch_count": scratches,
         "total_days": len(traded),
-        "notrade_count": len(rows_out) - len(traded),
+        "notrade_count": max(0, cand_signals - len(traded)),
         "actual_win_rate": wr,
         "profit_factor": pf,
+        "pf_ex_best": pf_ex_best,
+        "sample_sufficient": sample_sufficient,
+        "wf_tf_label": wf_tf_label,
+        "btc_guard_skips": btc_guard_skips,
+        "best_session_label": best_session_label,
         "sqn": sqn,
         "avg_r": avg_r,
         "max_dd_pct": round(max_dd, 2),
         "total_profit_jpy": round(sum(r["profit_jpy"] for r in traded), 0),
-        "history_rows": rows_out,
+        "history_rows": display_rows,
     }
 
 
@@ -854,16 +1364,23 @@ def analyze_crypto_symbol(
     spot_meta_row: dict = None,
     with_orderbook: bool = False,
     parallel_fetch: bool = True,
+    btc_15m: pd.DataFrame = None,
+    btc_1d: pd.DataFrame = None,
 ) -> dict:
     s = normalize_symbol(sym)
     meta = resolve_crypto_metadata(s)
     spec = get_style_spec(style)
+    pfx = spec.get("pfx", "デイトレード")
     btc_reg = btc_regime if isinstance(btc_regime, dict) else compute_btc_market_regime(btc_5m)
     need_deriv = not (isinstance(bulk_deriv_map, dict) and s in bulk_deriv_map)
 
+    lim_5m = 900 if pfx == "スキャルピング" else 300
+    need_15m = (pfx == "デイトレード")
+
     if parallel_fetch:
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            f_5m = ex.submit(fetch_crypto_5m_cached, s, 300)
+        with ThreadPoolExecutor(max_workers=7) as ex:
+            f_5m = ex.submit(fetch_crypto_5m_cached, s, lim_5m)
+            f_15m = ex.submit(fetch_crypto_15m_cached, s, 600) if need_15m else None
             f_1d = ex.submit(fetch_crypto_1d_cached, s, 250)
             f_1wk = ex.submit(fetch_crypto_1wk_cached, s, 150)
             f_drv = ex.submit(fetch_crypto_derivatives_metrics, s) if need_deriv else None
@@ -871,13 +1388,15 @@ def analyze_crypto_symbol(
             f_intel = ex.submit(load_symbol_intel, s)
 
             df_5m = f_5m.result()
+            df_15m = f_15m.result() if f_15m is not None else None
             df_1d = f_1d.result()
             df_1wk = f_1wk.result()
             deriv = f_drv.result() if f_drv is not None else bulk_deriv_map[s]
             ob = f_ob.result() if f_ob is not None else {"valid": False}
             sh_intel = f_intel.result()
     else:
-        df_5m = fetch_crypto_5m_cached(s, 300)
+        df_5m = fetch_crypto_5m_cached(s, lim_5m)
+        df_15m = fetch_crypto_15m_cached(s, 600) if need_15m else None
         df_1d = fetch_crypto_1d_cached(s, 250)
         df_1wk = fetch_crypto_1wk_cached(s, 150)
         deriv = bulk_deriv_map[s] if not need_deriv else fetch_crypto_derivatives_metrics(s)
@@ -1072,13 +1591,22 @@ def analyze_crypto_symbol(
 
     vol_24h_u = float(spot_meta_row.get("vol_usdt", 0.0)) if isinstance(spot_meta_row, dict) else 0.0
     cost_rate = _estimate_roundtrip_cost(meta["genre"], vol_24h_u)
-    wf = _run_crypto_walk_forward(df_5m, df_1d, s, style, usdjpy, opt_qty, cost_rate=cost_rate)
+    wf = _run_crypto_walk_forward(
+        df_5m, df_15m, df_1d, s, style, usdjpy,
+        total_cap_jpy, risk_pct, cost_rate=cost_rate,
+        btc_5m=btc_5m, btc_15m=btc_15m, btc_1d=btc_1d,
+        poc_1wk=poc_1wk,
+    )
     ft_bonus = 0.0
-    if wf["total_days"] >= 3:
+    if wf.get("sample_sufficient", False):
         if wf["actual_win_rate"] < 42.0 or wf["profit_factor"] < 0.90:
             ft_bonus = -8.0
             exec_score = min(exec_score, 3)
-        elif wf["actual_win_rate"] >= 58.0 and wf["profit_factor"] >= 1.4:
+        elif (
+            wf["actual_win_rate"] >= 55.0
+            and wf["profit_factor"] >= 1.35
+            and (wf.get("pf_ex_best", 0.0) >= 1.05 or wf["win_count"] < 3)
+        ):
             ft_bonus = 5.0
 
     btc_guarded = bool(s != "BTC" and btc_reg.get("force_grade_c"))
@@ -1181,7 +1709,19 @@ def analyze_crypto_symbol(
 def fetch_focused_crypto_detail(sym: str, style: str, usdjpy: float, total_cap_jpy: float, risk_pct: float, boosts_tuple: tuple) -> dict:
     """フォーカス対象銘柄の精密解析（実板・OI4象限・コンフルエンス）を25秒短TTLキャッシュ"""
     active_boosts = set(boosts_tuple)
-    btc_5m = fetch_crypto_5m_cached("BTC", 300)
+    pfx = get_style_spec(style).get("pfx", "デイトレード")
+    btc_lim_5m = 900 if pfx == "スキャルピング" else 300
+    need_btc_15m = (pfx == "デイトレード")
+    need_btc_1d = pfx in ("スイングトレード", "バイ＆ホールド")
+
+    with ThreadPoolExecutor(max_workers=3) as ex_b:
+        f_b5 = ex_b.submit(fetch_crypto_5m_cached, "BTC", btc_lim_5m)
+        f_b15 = ex_b.submit(fetch_crypto_15m_cached, "BTC", 600) if need_btc_15m else None
+        f_b1d = ex_b.submit(fetch_crypto_1d_cached, "BTC", 250) if need_btc_1d else None
+        btc_5m = f_b5.result()
+        btc_15m = f_b15.result() if f_b15 is not None else None
+        btc_1d = f_b1d.result() if f_b1d is not None else None
+
     btc_regime = compute_btc_market_regime(btc_5m)
     return analyze_crypto_symbol(
         sym, style, usdjpy, btc_5m,
@@ -1190,6 +1730,8 @@ def fetch_focused_crypto_detail(sym: str, style: str, usdjpy: float, total_cap_j
         btc_regime=btc_regime,
         with_orderbook=True,
         parallel_fetch=True,
+        btc_15m=btc_15m,
+        btc_1d=btc_1d,
     )
 
 
@@ -1197,14 +1739,22 @@ def fetch_focused_crypto_detail(sym: str, style: str, usdjpy: float, total_cap_j
 def scan_crypto_universe(style: str, usdjpy: float, total_cap_jpy: float, risk_pct: float, boosts_tuple: tuple) -> tuple:
     """2段階高速スキャン（ニュース分離・並列初期通信＋6並列一括OHLCV解析）"""
     active_boosts = set(boosts_tuple)
+    pfx = get_style_spec(style).get("pfx", "デイトレード")
+    btc_lim_5m = 900 if pfx == "スキャルピング" else 300
+    need_btc_15m = (pfx == "デイトレード")
+    need_btc_1d = pfx in ("スイングトレード", "バイ＆ホールド")
 
-    with ThreadPoolExecutor(max_workers=3) as ex_init:
+    with ThreadPoolExecutor(max_workers=5) as ex_init:
         f_spot = ex_init.submit(fetch_exchange_spot_tickers)
         f_deriv = ex_init.submit(fetch_all_derivatives_bulk)
-        f_btc = ex_init.submit(fetch_crypto_5m_cached, "BTC", 300)
+        f_btc = ex_init.submit(fetch_crypto_5m_cached, "BTC", btc_lim_5m)
+        f_b15 = ex_init.submit(fetch_crypto_15m_cached, "BTC", 600) if need_btc_15m else None
+        f_b1d = ex_init.submit(fetch_crypto_1d_cached, "BTC", 250) if need_btc_1d else None
         spot_list = f_spot.result()
         bulk_deriv = f_deriv.result()
         btc_5m = f_btc.result()
+        btc_15m = f_b15.result() if f_b15 is not None else None
+        btc_1d = f_b1d.result() if f_b1d is not None else None
 
     spot_map = {x["symbol"]: x for x in spot_list}
 
@@ -1243,7 +1793,8 @@ def scan_crypto_universe(style: str, usdjpy: float, total_cap_jpy: float, risk_p
                 analyze_crypto_symbol,
                 sym, style, usdjpy, btc_5m, total_cap_jpy, risk_pct,
                 active_boosts, None, bulk_deriv, btc_regime,
-                spot_map.get(sym), False, False
+                spot_map.get(sym), False, False,
+                btc_15m, btc_1d
             ): sym
             for sym, _, _, _ in universe
         }
@@ -1495,6 +2046,9 @@ def build_crypto_verdict_html(r: dict, usdjpy: float) -> str:
 
     tot_jpy = wf["total_profit_jpy"]
     tot_col = "#10b981" if tot_jpy >= 0 else "#ef4444"
+    wf_tf_s = f" ｜ {html.escape(wf.get('wf_tf_label', ''))}" if wf.get("wf_tf_label") else ""
+    sess_s = f" ｜ 最強時間帯: <b>{html.escape(wf.get('best_session_label', ''))}</b>" if wf.get("best_session_label") else ""
+    samp_warn_s = ' <span style="color:#f59e0b;">(サンプル不足)</span>' if not wf.get("sample_sufficient", True) else ""
 
     tv_url = f"https://www.tradingview.com/chart/?symbol=OKX%3A{urllib.parse.quote(sym)}USDT"
     okx_url = f"https://www.okx.com/trade-spot/{urllib.parse.quote(sym.lower())}-usdt"
@@ -1535,10 +2089,10 @@ def build_crypto_verdict_html(r: dict, usdjpy: float) -> str:
         f'{build_crypto_forecast_svg(r)}'
         f'</div>'
         f'<div style="background:rgba(2,6,23,0.85);border:1px solid rgba(56,189,248,0.35);border-radius:8px;padding:10px 12px;margin-top:10px;">'
-        f'<div style="font-size:12px;font-weight:800;color:#38bdf8;margin-bottom:4px;">📊 スタイル適応型リークフリー検証（往復コスト{r.get("cost_rate_pct", 0.15)}%反映・現物LONG）</div>'
-        f'<div style="font-size:11px;color:#fde047;margin-bottom:6px;">約定 {wf["total_days"]}戦 / 見送り {wf["notrade_count"]}日 ｜ 実質勝率: <b>{wf["actual_win_rate"]}%</b> ｜ PF: <b>{wf["profit_factor"]}</b> ｜ SQN: <b>{wf["sqn"]}</b> ｜ 累計損益: <b style="color:{tot_col};">{tot_jpy:+,.0f}円</b></div>'
+        f'<div style="font-size:12px;font-weight:800;color:#38bdf8;margin-bottom:4px;">📊 スタイル適応型リークフリー検証（往復コスト{r.get("cost_rate_pct", 0.15)}%反映・現物LONG{wf_tf_s}）</div>'
+        f'<div style="font-size:11px;color:#fde047;margin-bottom:6px;">約定 {wf["total_days"]}戦 / 見送り {wf["notrade_count"]}回 ｜ 実質勝率: <b>{wf["actual_win_rate"]}%</b>{samp_warn_s} ｜ PF: <b>{wf["profit_factor"]}</b> (外れ値除去PF: <b>{wf.get("pf_ex_best", 0)}</b>) ｜ SQN: <b>{wf["sqn"]}</b> ｜ BTC回避: <b>{wf.get("btc_guard_skips", 0)}回</b>{sess_s} ｜ 累計損益: <b style="color:{tot_col};">{tot_jpy:+,.0f}円</b></div>'
         f'{eq_svg}'
-        f'<div class="admin-table-container"><table class="admin-table"><thead><tr><th>検証日(UTC)</th><th>戦術</th><th>約定→決済</th><th>結果</th><th>純損益(円換算)</th></tr></thead><tbody>{rows_html}</tbody></table></div>'
+        f'<div class="admin-table-container"><table class="admin-table"><thead><tr><th>検証日(JST)</th><th>戦術</th><th>約定→決済</th><th>結果</th><th>純損益(円換算)</th></tr></thead><tbody>{rows_html}</tbody></table></div>'
         f'</div>'
     )
 
@@ -1662,6 +2216,7 @@ def render_crypto_card(r: dict, usdjpy: float, rank: int = None, kp: str = "card
     wf = r["forward_test"]
     tot_p_jpy = wf["total_profit_jpy"]
     tot_p_col = "#10b981" if tot_p_jpy >= 0 else "#ef4444"
+    samp_badge_card = ' <span style="color:#f59e0b;">(サンプル不足)</span>' if not wf.get("sample_sufficient", True) else ""
 
     cv, tp_v, sl_v = float(r["raw_close"]), float(r["raw_tp"]), float(r["raw_sl"])
     half_v = round_crypto_px(cv + (cv - sl_v))
@@ -1722,7 +2277,7 @@ def render_crypto_card(r: dict, usdjpy: float, rank: int = None, kp: str = "card
         f'<span class="card-rr-pin" style="left:{pos_tp}%;background:#10b981;"></span>'
         f'</div></div>'
         f'<div class="card-perf-strip">'
-        f'<span>📊 WF検証: 勝率 <b style="color:#fde047;">{wf["actual_win_rate"]}%</b> ({wf["win_count"]}勝{wf["lose_count"]}敗)</span>'
+        f'<span>📊 WF検証: 勝率 <b style="color:#fde047;">{wf["actual_win_rate"]}%</b>{samp_badge_card} ({wf["win_count"]}勝{wf["lose_count"]}敗)</span>'
         f'<span>PF <b style="color:#38bdf8;">{wf["profit_factor"]}</b> ｜ SQN <b style="color:#c084fc;">{wf["sqn"]}</b> ｜ 累計 <b style="color:{tot_p_col};">{tot_p_jpy:+,.0f}円</b></span>'
         f'</div>'
         f'<details class="quant-detail-drawer"><summary>📂 3階層MTF・先物4象限・実板壁・円換算OCO全指標を展開</summary>'
@@ -2223,7 +2778,7 @@ def render_ieo_new_listings_tab(
 # 6. 公式説明書ページ（クリプト用語＆アルゴリズム辞典 v4.5）
 # =========================================================================
 def render_crypto_manual_page():
-    st.markdown('<div class="glass-header" style="border-left:4px solid #38bdf8;"><div style="font-size:18px;font-weight:800;color:#f8fafc;">📖 YAMASHISHI CRYPTO LAB v4.5 公式説明書・用語辞典</div><div style="font-size:11.5px;color:#94a3b8;margin-top:4px;">急騰急落リロック予測・BTCサーキットブレーカー・先物OI4象限・実板壁・非定常モンテカルロの実戦活用法を解説します。</div></div>', unsafe_allow_html=True)
+    st.markdown('<div class="glass-header" style="border-left:4px solid #38bdf8;"><div style="font-size:18px;font-weight:800;color:#f8fafc;">📖 YAMASHISHI CRYPTO LAB v4.5 公式説明書・用語辞典</div><div style="font-size:11.5px;color:#94a3b8;margin-top:4px;">急騰急落リロック予測・BTCサーキットブレーカー・先物OI4象限・非定常モンテカルロの実戦活用法を解説します。</div></div>', unsafe_allow_html=True)
     if st.button("⬅️ メイン画面に戻る", key="cman_back_top", use_container_width=True, type="primary"):
         st.session_state["navigation_page"] = "TOP"
         st.session_state["scroll_top_trig"] = int(time.time() * 1000)
