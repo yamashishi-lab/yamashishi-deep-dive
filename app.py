@@ -14,11 +14,11 @@ from core_crypto import (
     fetch_usdjpy_rate, fetch_fear_and_greed, fetch_all_derivatives_bulk,
     fetch_crypto_derivatives_metrics, fetch_orderbook_depth, compute_key_levels,
     inject_force_scroll_top_js,
-    fetch_crypto_5m_cached, fetch_crypto_15m_cached, fetch_crypto_1d_cached, fetch_crypto_1wk_cached,
+    fetch_crypto_5m_cached, fetch_crypto_1d_cached, fetch_crypto_1wk_cached,
     fetch_exchange_spot_tickers, fetch_crypto_news_feed,
-    fetch_crypto_ipo_announcements, fetch_recent_crypto_listings,
     load_symbol_intel, sync_lab_to_shared,
-    db_get, db_set, record_system_error, get_system_error_logs, clear_system_error_logs,
+    db_get, db_set, db_prefetch_keys,
+    record_system_error, get_system_error_logs, clear_system_error_logs,
     load_gemini_cfg, save_llm_encrypted, call_real_llm_api, test_single_llm_api,
     gen_code, gen_tok, clean_k, sanitize_api_key, hash_pin, verify_pin,
     get_raw_header_fp, get_client_fp
@@ -31,6 +31,15 @@ st.set_page_config(
     layout="centered",
     initial_sidebar_state="collapsed"
 )
+
+# 起動時コアキー一括プリフェッチ（Supabase直列REST待ち解消）
+db_prefetch_keys([
+    "crypto_mem",
+    "crypto_sec",
+    "crypto_llm",
+    "crypto_oi_snapshots_v1",
+    "crypto_ai_council_cache_v1",
+])
 
 
 # =========================================================================
@@ -299,15 +308,30 @@ def _user_key(prefix: str, em: str) -> str:
     return f"{prefix}_{hashlib.md5(em.strip().lower().encode()).hexdigest()[:16]}"
 
 
+# ログイン確定直後にユーザー別キー群を一括プリフェッチ
+if cu_active:
+    db_prefetch_keys([
+        _user_key("crypto_prefs", cu_active),
+        _user_key("crypto_wl", cu_active),
+        _user_key("crypto_journal", cu_active),
+    ])
+
+
 def load_user_prefs(em: str) -> dict:
-    p = db_get(_user_key("crypto_prefs", em), {
+    default_p = {
         "investment_style": "⚡ デイトレード (UTC日足切替・セッション完結)",
         "active_boosts": ["core_vol", "core_inst", "core_mom"],
         "total_capital_jpy": 1000000,
         "risk_tolerance_pct": 2.0,
-        "survival_cut_pct": 80
-    }) if em else {}
-    return p if isinstance(p, dict) else {}
+        "survival_cut_pct": 80,
+        "api_saver_mode": True,
+    }
+    p = db_get(_user_key("crypto_prefs", em), default_p) if em else dict(default_p)
+    if not isinstance(p, dict):
+        return dict(default_p)
+    for dk, dv in default_p.items():
+        p.setdefault(dk, dv)
+    return p
 
 
 def save_user_prefs(em: str, p: dict):
@@ -345,6 +369,56 @@ DEFAULT_AGENTS = {
     "AEGIS": {"name": "AEGIS", "icon": "🛡️", "role_title": "スタイル別WF検証・SQN・円予算数量管理"},
     "NEXUS": {"name": "NEXUS", "icon": "👑", "role_title": "最終現物買い(SPOT LONG)執行裁定統括"},
 }
+
+AI_COUNCIL_CACHE_KEY = "crypto_ai_council_cache_v1"
+AI_COUNCIL_TTL_SEC = 7200  # 2時間
+AI_COUNCIL_MAX_ENTRIES = 40
+
+
+def _council_db_cache_id(sym: str, style_name: str) -> str:
+    today_jst = now_jst().strftime("%Y-%m-%d")
+    return f"{normalize_symbol(sym)}|{str(style_name).strip()}|{today_jst}"
+
+
+def _get_cached_ai_council(sym: str, style_name: str):
+    cid = _council_db_cache_id(sym, style_name)
+    cache_map = db_get(AI_COUNCIL_CACHE_KEY, {}, readonly=True)
+    if not isinstance(cache_map, dict):
+        return None
+    ent = cache_map.get(cid)
+    if not isinstance(ent, dict):
+        return None
+    ts = int(ent.get("ts", 0))
+    if (int(time.time()) - ts) > AI_COUNCIL_TTL_SEC:
+        return None
+    turns = ent.get("turns")
+    eng = str(ent.get("engine", ""))
+    if isinstance(turns, list) and turns:
+        return turns, eng
+    return None
+
+
+def _save_cached_ai_council(sym: str, style_name: str, turns: list, engine_label: str):
+    if not isinstance(turns, list) or not turns:
+        return
+    cid = _council_db_cache_id(sym, style_name)
+    now_ts = int(time.time())
+    cache_map = db_get(AI_COUNCIL_CACHE_KEY, {})
+    if not isinstance(cache_map, dict):
+        cache_map = {}
+    cleaned = {
+        k: v for k, v in cache_map.items()
+        if isinstance(v, dict) and (now_ts - int(v.get("ts", 0))) <= AI_COUNCIL_TTL_SEC
+    }
+    cleaned[cid] = {
+        "ts": now_ts,
+        "turns": turns,
+        "engine": str(engine_label),
+    }
+    if len(cleaned) > AI_COUNCIL_MAX_ENTRIES:
+        sorted_keys = sorted(cleaned.keys(), key=lambda k: int(cleaned[k].get("ts", 0)), reverse=True)
+        cleaned = {k: cleaned[k] for k in sorted_keys[:AI_COUNCIL_MAX_ENTRIES]}
+    db_set(AI_COUNCIL_CACHE_KEY, cleaned)
 
 
 def compute_btc_market_regime(btc_5m: pd.DataFrame) -> dict:
@@ -471,8 +545,8 @@ def _estimate_roundtrip_cost(genre: str, vol_24h_usdt: float = 0.0) -> float:
     return 0.0035
 
 
-def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str, style: str, usdjpy: float, qty: float, cost_rate: float = 0.0015, base_pos_jpy: float = 0.0) -> dict:
-    """スタイル適応型（短期5m/15m自動補完アジアレンジ・VWAP押し目 / 中長期1d MA25押し目）完全リークフリー検証"""
+def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str, style: str, usdjpy: float, qty: float, cost_rate: float = 0.0015) -> dict:
+    """スタイル適応型（短期5mアジアレンジ・VWAP押し目 / 中長期1d MA25押し目）完全リークフリー検証"""
     empty_res = {
         "win_count": 0, "lose_count": 0, "scratch_count": 0, "total_days": 0,
         "notrade_count": 0, "actual_win_rate": 0.0, "profit_factor": 0.0,
@@ -503,7 +577,7 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
                 tr_arr = np.maximum(hi[idx - 14:idx] - lo[idx - 14:idx], np.abs(hi[idx - 14:idx] - cl[idx - 15:idx - 1]))
                 atr_v = max(float(np.mean(tr_arr)), entry_px * 0.02)
                 sl_dist = float(np.clip(atr_v * float(spec["atr_sl_mult"]), entry_px * spec["sl_min_pct"], entry_px * spec["sl_max_pct"]))
-                tp_dist = float(np.clip(atr_v * float(spec.get("atr_tp_mult", 3.2)), entry_px * spec["tp_min_pct"], entry_px * spec["tp_max_pct"]))
+                tp_dist = float(np.clip(sl_dist * 2.1, entry_px * spec["tp_min_pct"], entry_px * spec["tp_max_pct"]))
                 sl_px = entry_px - sl_dist
                 tp_px = entry_px + tp_dist
                 half_trig = entry_px + sl_dist
@@ -513,7 +587,6 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
                 end_j = min(idx + max_hold, len(cl) - 1)
 
                 for j in range(idx, end_j + 1):
-                    # 同一バー内ではSL優先で厳格判定し、+1.0R到達後のSL建値引き上げは次バーから有効
                     if lo[j] <= sl_px:
                         sl_fill = sl_px * 0.999
                         exit_px = (0.5 * half_px + 0.5 * sl_fill) if half_done else sl_fill
@@ -538,12 +611,11 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
                 else:
                     outcome = f"⚖️ 半分利確後建値撤退 ({r_mult:+.2f}R)"
 
-                ref_jpy = base_pos_jpy if base_pos_jpy > 0 else (entry_px * qty * usdjpy)
-                prof_jpy = round(ref_jpy * net_ret, 0)
+                prof_jpy = round(entry_px * qty * usdjpy * net_ret, 0)
                 rows_out.append({
                     "date": entry_dt,
                     "entry_hm": f"{end_j - idx + 1}d保有",
-                    "plan_short": f"{pfx[:4]}(1d/MA25)",
+                    "plan_short": f"{pfx[:4]}(MA25押目)",
                     "entry_str": fmt_usdt(entry_px),
                     "exit_str": fmt_usdt(exit_px),
                     "outcome": outcome,
@@ -557,35 +629,19 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
                 idx += 1
         rows_out = list(reversed(rows_out))[-14:]
     else:
-        today_u = now_utc().strftime("%Y-%m-%d")
-        src_intraday = df_5m
-        tf_tag = "5m"
-        min_bars_day = 24
-
-        udates = []
-        if src_intraday is not None and not src_intraday.empty:
-            d_list_5m = sorted(src_intraday.index.strftime("%Y-%m-%d").unique().tolist())
-            udates = [d for d in d_list_5m if d < today_u][-14:]
-
-        if len(udates) < 2:
-            df_15m_fb = fetch_crypto_15m_cached(sym, 600)
-            if df_15m_fb is not None and not df_15m_fb.empty:
-                src_intraday = df_15m_fb
-                tf_tag = "15m"
-                min_bars_day = 12
-                d_list_15m = sorted(src_intraday.index.strftime("%Y-%m-%d").unique().tolist())
-                udates = [d for d in d_list_15m if d < today_u][-14:]
-
-        if src_intraday is None or src_intraday.empty or len(udates) < 2:
+        if df_5m is None or df_5m.empty or len(df_5m) < 120:
             return empty_res
-
-        tmp = src_intraday.copy()
+        tmp = df_5m.copy()
         tmp["_d"] = tmp.index.strftime("%Y-%m-%d")
+        today_u = now_utc().strftime("%Y-%m-%d")
+        udates = [d for d in sorted(tmp["_d"].unique().tolist()) if d < today_u][-14:]
+        if len(udates) < 2:
+            return empty_res
 
         rows_out = []
         for d_str in reversed(udates):
             sub = tmp[tmp["_d"] == d_str]
-            if len(sub) < min_bars_day:
+            if len(sub) < 24:
                 continue
             op = sub["Open"].values.astype(float)
             hi = sub["High"].values.astype(float)
@@ -594,16 +650,8 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
             vo = np.maximum(sub["Volume"].values.astype(float), 1.0)
             hms = sub.index.strftime("%H:%M").tolist()
 
-            # Deep Diveと同一のUTC 00:00〜06:00基準でAsia高値を定義し、UTC 06:00以降のバーからエントリー判定
-            asia_mask = (sub.index.hour < 6)
-            if np.any(asia_mask) and np.any(~asia_mask):
-                asia_hi = float(np.max(hi[asia_mask]))
-                start_idx = int(np.argmax(~asia_mask))
-            else:
-                init_n = max(4, len(hi) // 4)
-                asia_hi = float(np.max(hi[:init_n]))
-                start_idx = init_n
-
+            init_n = min(24, max(12, len(hi) // 4))
+            asia_hi = float(np.max(hi[:init_n]))
             typ = (hi + lo + cl) / 3.0
             vwap_arr = np.cumsum(typ * vo) / np.cumsum(vo)
 
@@ -621,7 +669,7 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
             outcome = "⚪ 条件未達・見送り (NO TRADE)"
             rcat = "NOTRADE"
 
-            for i in range(start_idx, len(cl) - 1):
+            for i in range(init_n, len(cl) - 1):
                 if not entered:
                     if i >= 15:
                         df_c = np.diff(cl[i - 14:i + 1])
@@ -644,7 +692,6 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
                         half_trig = entry_px + sl_dist
                     continue
 
-                # 同一バー内ではSL優先で厳格判定し、+1.0R到達後のSL建値引き上げは次バーから有効
                 if lo[i] <= sl_px:
                     sl_fill = sl_px * 0.9995
                     exit_px = (0.5 * half_px + 0.5 * sl_fill) if half_done else sl_fill
@@ -673,12 +720,11 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
                 rcat = "WIN" if r_mult >= 0.15 else ("LOSE" if r_mult <= -0.15 else "SCRATCH")
                 outcome = f"{'⭕ UTC引け利確' if rcat == 'WIN' else ('🛡️ UTC引け損切' if rcat == 'LOSE' else '⚖️ 建値撤退')} ({r_mult:+.2f}R)"
 
-            ref_jpy = base_pos_jpy if base_pos_jpy > 0 else (entry_px * qty * usdjpy)
-            prof_jpy = 0.0 if rcat == "NOTRADE" else round(ref_jpy * net_ret, 0)
+            prof_jpy = 0.0 if rcat == "NOTRADE" else round(entry_px * qty * usdjpy * net_ret, 0)
             rows_out.append({
                 "date": d_str,
                 "entry_hm": entry_hm,
-                "plan_short": f"{pfx[:4]}({tf_tag}/Asia・VWAP)",
+                "plan_short": f"{pfx[:4]}(Asia/VWAP)",
                 "entry_str": fmt_usdt(entry_px) if rcat != "NOTRADE" else "待機",
                 "exit_str": fmt_usdt(exit_px) if rcat != "NOTRADE" else "未約定",
                 "outcome": outcome,
@@ -726,6 +772,36 @@ def _run_crypto_walk_forward(df_5m: pd.DataFrame, df_1d: pd.DataFrame, sym: str,
     }
 
 
+def _apply_crypto_news_overlay_fast(items: list, news_items: list) -> list:
+    """キャッシュ済み銘柄リストに対してニュース速報の影響だけをメモリ上でミリ秒単位に再計算・上書き"""
+    if not items:
+        return []
+    n_list = news_items or []
+    out = []
+    for raw_it in items:
+        it = dict(raw_it)
+        s = it["symbol"]
+        nm_head = str(it.get("name", "")).split(" ")[0].upper()
+        rel_news = [
+            n for n in n_list
+            if s in n.get("title", "").upper() or (nm_head and nm_head in n.get("title", "").upper())
+        ]
+        news_adj = (4.5 if rel_news[0]["sent"] == "POS" else (-6.5 if rel_news[0]["sent"] == "NEG" else 1.5)) if rel_news else 0.0
+        base_no_news = float(it.get("_base_expect_no_news", it.get("expect_pct", 50.0)))
+        new_exp = round(float(np.clip(base_no_news + news_adj, 8.0, 98.5)), 1)
+        it["rel_news"] = rel_news
+        it["news_adj"] = news_adj
+        it["expect_pct"] = new_exp
+        if it.get("has_dd") and isinstance(it.get("dd_res"), dict):
+            dd_sc = float(it["dd_res"].get("dd_score", new_exp))
+            it["fusion_expect_pct"] = round(float(np.clip(new_exp * 0.5 + dd_sc * 0.5, 8.0, 98.5)), 1)
+        else:
+            it["fusion_expect_pct"] = new_exp
+        out.append(it)
+    out.sort(key=lambda x: (1 if x["exec_score"] >= 4 else 0, x["fusion_expect_pct"]), reverse=True)
+    return out
+
+
 def analyze_crypto_symbol(
     sym: str,
     style: str,
@@ -734,22 +810,41 @@ def analyze_crypto_symbol(
     total_cap_jpy: float,
     risk_pct: float,
     active_boosts: set,
-    news_items: list,
+    news_items: list = None,
     bulk_deriv_map: dict = None,
     btc_regime: dict = None,
     spot_meta_row: dict = None,
     with_orderbook: bool = False,
+    parallel_fetch: bool = True,
 ) -> dict:
     s = normalize_symbol(sym)
     meta = resolve_crypto_metadata(s)
     spec = get_style_spec(style)
     btc_reg = btc_regime if isinstance(btc_regime, dict) else compute_btc_market_regime(btc_5m)
+    need_deriv = not (isinstance(bulk_deriv_map, dict) and s in bulk_deriv_map)
 
-    df_5m = fetch_crypto_5m_cached(s, 900)
-    df_1d = fetch_crypto_1d_cached(s, 250)
-    df_1wk = fetch_crypto_1wk_cached(s, 150)
-    deriv = bulk_deriv_map[s] if (isinstance(bulk_deriv_map, dict) and s in bulk_deriv_map) else fetch_crypto_derivatives_metrics(s)
-    ob = fetch_orderbook_depth(s, depth=40) if with_orderbook else {"valid": False}
+    if parallel_fetch:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            f_5m = ex.submit(fetch_crypto_5m_cached, s, 300)
+            f_1d = ex.submit(fetch_crypto_1d_cached, s, 250)
+            f_1wk = ex.submit(fetch_crypto_1wk_cached, s, 150)
+            f_drv = ex.submit(fetch_crypto_derivatives_metrics, s) if need_deriv else None
+            f_ob = ex.submit(fetch_orderbook_depth, s, 40) if with_orderbook else None
+            f_intel = ex.submit(load_symbol_intel, s)
+
+            df_5m = f_5m.result()
+            df_1d = f_1d.result()
+            df_1wk = f_1wk.result()
+            deriv = f_drv.result() if f_drv is not None else bulk_deriv_map[s]
+            ob = f_ob.result() if f_ob is not None else {"valid": False}
+            sh_intel = f_intel.result()
+    else:
+        df_5m = fetch_crypto_5m_cached(s, 300)
+        df_1d = fetch_crypto_1d_cached(s, 250)
+        df_1wk = fetch_crypto_1wk_cached(s, 150)
+        deriv = bulk_deriv_map[s] if not need_deriv else fetch_crypto_derivatives_metrics(s)
+        ob = fetch_orderbook_depth(s, depth=40) if with_orderbook else {"valid": False}
+        sh_intel = load_symbol_intel(s)
 
     if df_5m is None or df_5m.empty or len(df_5m) < 25:
         return None
@@ -803,6 +898,12 @@ def analyze_crypto_symbol(
 
     recent_96_h = float(np.max(h[-96:])) if len(h) >= 12 else float(np.max(h))
     recent_96_l = float(np.min(l[-96:])) if len(l) >= 12 else float(np.min(l))
+    liq_short_px = round_crypto_px(recent_96_h * 1.02)
+    liq_long_hunt_px = round_crypto_px(recent_96_l * 0.982)
+    liq_zones = [
+        {"name": "50xショート清算帯", "lo": round_crypto_px(recent_96_h * 1.015), "hi": round_crypto_px(recent_96_h * 1.025), "dir": "UP"},
+        {"name": "50xロング清算狩り帯", "lo": round_crypto_px(recent_96_l * 0.975), "hi": round_crypto_px(recent_96_l * 0.985), "dir": "DOWN"},
+    ]
 
     daily_score, ma25_val, ma75_val, ma200_val, daily_atr = 50, cv, cv, cv, cv * 0.03
     ma_align_lbl = "MA均衡"
@@ -840,15 +941,6 @@ def analyze_crypto_symbol(
                 vp_struct_lbl = f"🧱 直上しこり壁(HVN: {fmt_usdt(hvn_wall_px)})"
             elif float(np.mean([vp_hist[bi] for bi in above_bins])) <= vp_mean * 0.45:
                 vp_struct_lbl = "🚀 上値真空地帯(LVN・青天井)"
-
-    # ATR適応型の推定清算帯
-    atr_r = float(np.clip((daily_atr / max(cv, 1e-12)) * 0.65, 0.015, 0.045))
-    liq_short_px = round_crypto_px(recent_96_h * (1.0 + atr_r))
-    liq_long_hunt_px = round_crypto_px(recent_96_l * (1.0 - atr_r))
-    liq_zones = [
-        {"name": "推定清算帯(上)", "lo": round_crypto_px(recent_96_h * (1.0 + atr_r * 0.7)), "hi": round_crypto_px(recent_96_h * (1.0 + atr_r * 1.2)), "dir": "UP"},
-        {"name": "推定清算帯(下)", "lo": round_crypto_px(recent_96_l * (1.0 - atr_r * 1.2)), "hi": round_crypto_px(recent_96_l * (1.0 - atr_r * 0.7)), "dir": "DOWN"},
-    ]
 
     weekly_score, poc_1wk, cagr_wk = 50, cv, 0.0
     if df_1wk is not None and len(df_1wk) >= 12:
@@ -888,7 +980,8 @@ def analyze_crypto_symbol(
     oi_chg_4h = float(deriv.get("oi_chg_4h_pct", 0.0)) if deriv.get("valid") else 0.0
     oi_quad = _classify_oi_quadrant(price_4h_pct, oi_chg_4h)
 
-    rel_news = [n for n in news_items if s in n.get("title", "").upper() or meta["name"].split(" ")[0].upper() in n.get("title", "").upper()]
+    n_src = news_items or []
+    rel_news = [n for n in n_src if s in n.get("title", "").upper() or meta["name"].split(" ")[0].upper() in n.get("title", "").upper()]
     news_adj = (4.5 if rel_news[0]["sent"] == "POS" else (-6.5 if rel_news[0]["sent"] == "NEG" else 1.5)) if rel_news else 0.0
     fr_adj = 2.5 if (deriv.get("valid") and fr_pct <= -0.015) else (-3.0 if (deriv.get("valid") and fr_pct >= 0.05) else 0.0)
 
@@ -931,7 +1024,6 @@ def analyze_crypto_symbol(
     raw_qty = (risk_jpy / risk_per_unit_jpy) * float(spec["lot_mul"]) * alt_lot_mul
     max_qty = (float(total_cap_jpy) / max(cv * usdjpy, 1e-6)) * alt_lot_mul
     opt_qty = max(0.0001, min(raw_qty, max_qty))
-    pos_jpy_now = round(opt_qty * cv * usdjpy, 0)
 
     c1_mtf = bool(cv >= vwap_today * 0.996 and cv >= ma25_val * 0.985)
     c2_er = bool(eff_pct >= 26)
@@ -942,7 +1034,7 @@ def analyze_crypto_symbol(
 
     vol_24h_u = float(spot_meta_row.get("vol_usdt", 0.0)) if isinstance(spot_meta_row, dict) else 0.0
     cost_rate = _estimate_roundtrip_cost(meta["genre"], vol_24h_u)
-    wf = _run_crypto_walk_forward(df_5m, df_1d, s, style, usdjpy, opt_qty, cost_rate=cost_rate, base_pos_jpy=pos_jpy_now)
+    wf = _run_crypto_walk_forward(df_5m, df_1d, s, style, usdjpy, opt_qty, cost_rate=cost_rate)
     ft_bonus = 0.0
     if wf["total_days"] >= 3:
         if wf["actual_win_rate"] < 42.0 or wf["profit_factor"] < 0.90:
@@ -955,10 +1047,10 @@ def analyze_crypto_symbol(
     if btc_guarded:
         exec_score = min(exec_score, 3)
 
-    expect_pct = round(float(np.clip(
-        tech_win * 0.84 + ofi_z * 3.3 + rs_30m * 1.15 + news_adj + fr_adj + oi_quad["exp_adj"] + ft_bonus + alt_exp_adj + 5.0,
-        8.0, 98.5
-    )), 1)
+    base_expect_no_news = round(float(
+        tech_win * 0.84 + ofi_z * 3.3 + rs_30m * 1.15 + fr_adj + oi_quad["exp_adj"] + ft_bonus + alt_exp_adj + 5.0
+    ), 2)
+    expect_pct = round(float(np.clip(base_expect_no_news + news_adj, 8.0, 98.5)), 1)
 
     if btc_guarded:
         exec_grade = "🔴 Grade-C: BTC急落ガード発動中（アルト押し目待機・飛びつき厳禁）"
@@ -969,7 +1061,6 @@ def analyze_crypto_symbol(
     else:
         exec_grade = "🟡 Grade-C: 様子見・押し目待機（無理な飛びつき厳禁）"
 
-    sh_intel = load_symbol_intel(s)
     dd_res = sh_intel.get("dd_result") if isinstance(sh_intel.get("dd_result"), dict) else None
     has_dd = bool(dd_res)
     fusion_expect = round(float(np.clip(expect_pct * 0.5 + float(dd_res.get("dd_score", expect_pct)) * 0.5, 8.0, 98.5)), 1) if has_dd else expect_pct
@@ -989,8 +1080,6 @@ def analyze_crypto_symbol(
         "dca2_px": dca2_px,
         "liq_short_px": liq_short_px,
         "liq_long_hunt_px": liq_long_hunt_px,
-        "liq_zones": liq_zones,
-        "poc_1wk_raw": poc_1wk,
         "or15_high": round_crypto_px(or15_hi),
         "or15_low": round_crypto_px(or15_lo),
         "hvn_wall_px": hvn_wall_px,
@@ -1021,6 +1110,8 @@ def analyze_crypto_symbol(
         "poc_1wk_str": fmt_usdt(poc_1wk),
         "cagr_wk": cagr_wk,
         "tech_win": tech_win,
+        "_base_expect_no_news": base_expect_no_news,
+        "news_adj": news_adj,
         "expect_pct": expect_pct,
         "fusion_expect_pct": fusion_expect,
         "has_dd": has_dd,
@@ -1038,7 +1129,7 @@ def analyze_crypto_symbol(
         "exec_score": exec_score,
         "exec_grade": exec_grade,
         "qty": opt_qty,
-        "pos_jpy": pos_jpy_now,
+        "pos_jpy": round(opt_qty * cv * usdjpy, 0),
         "style_name": spec["pfx"],
         "beg_title": spec["beg_title"],
         "dur": spec["dur"],
@@ -1048,14 +1139,36 @@ def analyze_crypto_symbol(
     }
 
 
+@st.cache_data(ttl=25)
+def fetch_focused_crypto_detail(sym: str, style: str, usdjpy: float, total_cap_jpy: float, risk_pct: float, boosts_tuple: tuple) -> dict:
+    """フォーカス対象銘柄の精密解析（実板・OI4象限・コンフルエンス）を25秒短TTLキャッシュ"""
+    active_boosts = set(boosts_tuple)
+    btc_5m = fetch_crypto_5m_cached("BTC", 300)
+    btc_regime = compute_btc_market_regime(btc_5m)
+    return analyze_crypto_symbol(
+        sym, style, usdjpy, btc_5m,
+        total_cap_jpy, risk_pct, active_boosts,
+        news_items=None,
+        btc_regime=btc_regime,
+        with_orderbook=True,
+        parallel_fetch=True,
+    )
+
+
 @st.cache_data(ttl=60)
 def scan_crypto_universe(style: str, usdjpy: float, total_cap_jpy: float, risk_pct: float, boosts_tuple: tuple) -> tuple:
-    """2段階高速スキャン：一括Spot＋一括Derivativesで候補厳選後、最大6並列で一括OHLCV解析＋上位3銘柄実板補完"""
+    """2段階高速スキャン（ニュース分離・並列初期通信＋6並列一括OHLCV解析）"""
     active_boosts = set(boosts_tuple)
 
-    spot_list = fetch_exchange_spot_tickers()
+    with ThreadPoolExecutor(max_workers=3) as ex_init:
+        f_spot = ex_init.submit(fetch_exchange_spot_tickers)
+        f_deriv = ex_init.submit(fetch_all_derivatives_bulk)
+        f_btc = ex_init.submit(fetch_crypto_5m_cached, "BTC", 300)
+        spot_list = f_spot.result()
+        bulk_deriv = f_deriv.result()
+        btc_5m = f_btc.result()
+
     spot_map = {x["symbol"]: x for x in spot_list}
-    bulk_deriv = fetch_all_derivatives_bulk()
 
     priority_core = [
         "BTC", "ETH", "SOL", "XRP", "BNB", "ADA",
@@ -1083,9 +1196,7 @@ def scan_crypto_universe(style: str, usdjpy: float, total_cap_jpy: float, risk_p
             if len(universe) >= 28:
                 break
 
-    btc_5m = fetch_crypto_5m_cached("BTC", 900)
     btc_regime = compute_btc_market_regime(btc_5m)
-    news_items = fetch_crypto_news_feed("")
     results = []
 
     with ThreadPoolExecutor(max_workers=6) as ex:
@@ -1093,8 +1204,8 @@ def scan_crypto_universe(style: str, usdjpy: float, total_cap_jpy: float, risk_p
             ex.submit(
                 analyze_crypto_symbol,
                 sym, style, usdjpy, btc_5m, total_cap_jpy, risk_pct,
-                active_boosts, news_items, bulk_deriv, btc_regime,
-                spot_map.get(sym), False
+                active_boosts, None, bulk_deriv, btc_regime,
+                spot_map.get(sym), False, False
             ): sym
             for sym, _, _, _ in universe
         }
@@ -1107,34 +1218,6 @@ def scan_crypto_universe(style: str, usdjpy: float, total_cap_jpy: float, risk_p
                 record_system_error("scan_crypto_universe", e)
 
     results.sort(key=lambda x: (1 if x["exec_score"] >= 4 else 0, x["fusion_expect_pct"]), reverse=True)
-
-    # 上位3銘柄のみ実板オーダーブック深度を並列補完
-    if results:
-        top3_items = results[:3]
-        with ThreadPoolExecutor(max_workers=3) as ex_ob:
-            ob_futs = {
-                ex_ob.submit(fetch_orderbook_depth, it["symbol"], 40): it
-                for it in top3_items
-            }
-            for f_ob in as_completed(ob_futs):
-                it = ob_futs[f_ob]
-                try:
-                    ob_res = f_ob.result()
-                    if isinstance(ob_res, dict) and ob_res.get("valid"):
-                        it["orderbook"] = ob_res
-                        sym_it = it["symbol"]
-                        df_1d_it = fetch_crypto_1d_cached(sym_it, 250)
-                        df_5m_it = fetch_crypto_5m_cached(sym_it, 900)
-                        it["key_levels"] = compute_key_levels(
-                            df_1d_it,
-                            df_5m_it,
-                            ob=ob_res,
-                            liq_zones=it.get("liq_zones"),
-                            poc_1wk=float(it.get("poc_1wk_raw", 0.0)),
-                        )
-                except Exception:
-                    pass
-
     for r in results:
         sync_lab_to_shared(r["symbol"], r, persist=False)
 
@@ -1145,6 +1228,8 @@ def scan_crypto_universe(style: str, usdjpy: float, total_cap_jpy: float, risk_p
         "source_mode": "OKX/Bybit 一括REST" if spot_list else "yfinanceフォールバック",
     }
     return results, scan_meta
+
+
 # =========================================================================
 # 4. フォーカス画面用 SVGチャート2種 ＋ リッチ結論HTML ＋ AI監査合議
 # =========================================================================
@@ -1406,9 +1491,9 @@ def build_crypto_verdict_html(r: dict, usdjpy: float) -> str:
         f'<div class="beginner-action-box">'
         f'<b>🔰 {html.escape(r["name"])} {html.escape(r["beg_title"])}</b><br>'
         f'<b>💡 1. なぜ今この銘柄に注目なのか？</b><br>週足POC（{r["poc_1wk_str"]}）と日足25日線（{r["ma25_str"]}）に支えられ、対BTC超過リターン（{r["rs_30m"]:+.2f}%）・{html.escape(oi_quad.get("desc", ""))}<br>'
-        f'<b>🛒 2. 失敗しない注文の出し方（2段階DCA押し目買い）</b><br>成行飛びつきは避け、まずUTC当日VWAP付近（<b>{fmt_usdt(dca1)}</b>）で予算の50%（<b>{fmt_qty(half_q)} {sym}</b>）を指値買いし、推定清算帯付近（<b>{fmt_usdt(dca2)}</b>）に残りの50%を構えます（両方約定時の平均取得単価は <b>{fmt_usdt(avg_dca)}</b>）。<br>'
+        f'<b>🛒 2. 失敗しない注文の出し方（2段階DCA押し目買い）</b><br>成行飛びつきは避け、まずUTC当日VWAP付近（<b>{fmt_usdt(dca1)}</b>）で予算の50%（<b>{fmt_qty(half_q)} {sym}</b>）を指値買いし、50xロング清算狩り帯付近（<b>{fmt_usdt(dca2)}</b>）に残りの50%を構えます（両方約定時の平均取得単価は <b>{fmt_usdt(avg_dca)}</b>）。<br>'
         f'<b>💰 3. どこで利益確定する？</b><br>損切り幅と同じ利益（<b>{fmt_usdt(half_p)} / +1.0R</b>）に到達したら保有数量の50%を利確し、残りの逆指値を買値（建値）へ引き上げてノーリスクで最終目標（<b>{r["tp_usdt"]}</b>）を狙います。<br>'
-        f'<b>🛡️ 4. 資産を守る保険（ストップ狩り回避SL）</b><br>清算狩りの下ヒゲ刈りを避けるため、推定清算帯（{fmt_usdt(r.get("liq_long_hunt_px", sl))}）のさらに外側である <b>{r["sl_usdt"]}（{r["sl_jpy"]}）</b> に必ず逆指値を設定してください。'
+        f'<b>🛡️ 4. 資産を守る保険（ストップ狩り回避SL）</b><br>清算狩りの下ヒゲ刈りを避けるため、50x清算帯（{fmt_usdt(r.get("liq_long_hunt_px", sl))}）のさらに外側である <b>{r["sl_usdt"]}（{r["sl_jpy"]}）</b> に必ず逆指値を設定してください。'
         f'{build_crypto_forecast_svg(r)}'
         f'</div>'
         f'<div style="background:rgba(2,6,23,0.85);border:1px solid rgba(56,189,248,0.35);border-radius:8px;padding:10px 12px;margin-top:10px;">'
@@ -1420,10 +1505,40 @@ def build_crypto_verdict_html(r: dict, usdjpy: float) -> str:
     )
 
 
-def generate_crypto_council(r: dict, uq: str = "", hist: list = None, btc_regime: dict = None) -> tuple:
+def _build_rule_based_council_turns(r: dict, uq: str = "", btc_regime: dict = None) -> list:
+    sym = r["symbol"]
+    wf = r["forward_test"]
+    reg_lbl = (btc_regime or {}).get("badge", r.get("btc_regime_state", "RISK-ON"))
+    oi_lbl = (r.get("oi_quad") or {}).get("label", "-")
+    ob = r.get("orderbook") or {}
+    ob_txt = f"板不均衡{ob.get('imbalance_pct', 0):+.1f}% / 買壁{fmt_usdt(ob.get('bid_wall_px', 0))} / 売壁{fmt_usdt(ob.get('ask_wall_px', 0))}" if ob.get("valid") else "板情報標準"
+
+    if uq:
+        return [
+            {"speaker": "🔥 IGNIS", "role_label": "短期モメンタム執行 [統計推論]", "tone": "agree", "text": f"ご質問の点について、{sym}/USDTは現在 {r['price_usdt']}（{r['price_jpy']}）です。1回目DCA指値（{fmt_usdt(r.get('dca1_px', r['raw_vwap']))}）での反発確認後に分割エントリーするのが最も期待値が高いです。"},
+            {"speaker": "🛡️ AEGIS", "role_label": "リスク・資金管理 [統計推論]", "tone": "normal", "text": f"現在のBTCレジームは「{reg_lbl}」です。ストップ狩り回避SL {r['sl_usdt']}（{r['sl_jpy']}）を厳守し、+1.0R到達時に保有数量（{fmt_qty(r['qty'])} {sym}）の半分を利確して建値ロックしてください。"},
+        ]
+    return [
+        {"speaker": "🔥 IGNIS", "role_label": "短期モメンタム執行 [統計推論]", "tone": "agree" if r["diff"] >= 0 else "doubt", "text": f"{sym}/USDTは現在 {r['price_usdt']}（{r['price_jpy']} / 24h {r['diff']:+.2f}%）、対BTC 30m RSは {r['rs_30m']:+.2f}% です。1回目DCA（{fmt_usdt(r.get('dca1_px', r['raw_vwap']))}）への押し目反発確認後に現物買いを執行します。"},
+        {"speaker": "📐 TECHNOS", "role_label": "3階層MTF・実板壁解析 [統計推論]", "tone": "normal", "text": f"週足POC={r['poc_1wk_str']}×日足「{r['ma_align']}」×上値構造「{r['vp_struct']}」。実板状況は「{ob_txt}」で、売り壁手前の {r['tp_usdt']} をTP目標に設定しています。"},
+        {"speaker": "👁️ SENTINEL", "role_label": "BTCレジーム・OI4象限監査 [統計推論]", "tone": "rage" if r.get("btc_guarded") else "doubt", "text": f"BTC市場レジームは「{reg_lbl}」、先物需給は「{oi_lbl}」（FR年率 {r.get('fr_apr', 0):+.1f}%）。清算狩り帯 {fmt_usdt(r.get('liq_long_hunt_px', r['raw_sl']))} の外側 {r['sl_usdt']} 割れでは機械的に撤退します。"},
+        {"speaker": "🛡️ AEGIS", "role_label": "スタイル別WF・円予算管理 [統計推論]", "tone": "agree", "text": f"往復コスト{r.get('cost_rate_pct', 0.15)}%反映のWF検証（勝率 {wf['actual_win_rate']}% / PF={wf['profit_factor']} / SQN={wf['sqn']}）から推奨購入数量 {fmt_qty(r['qty'])} {sym}（約¥{r['pos_jpy']:,.0f}）を算出。+1.0R到達時に50%分割利確＋建値ロックを実行します。"},
+        {"speaker": "👑 NEXUS", "role_label": "最終執行裁定統括 [統計推論]", "tone": "normal", "text": f"【{r['exec_grade']}】統合期待度 {r['fusion_expect_pct']}%。{r['dur']} のルールに従い現物LONGで執行します。"},
+    ]
+
+
+def generate_crypto_council(r: dict, uq: str = "", hist: list = None, btc_regime: dict = None, force_refresh: bool = False) -> tuple:
     sym = r["symbol"]
     nm = r["name"]
     st_name = r["style_name"]
+    is_initial_call = (not str(uq or "").strip()) and (not hist)
+
+    if is_initial_call and not force_refresh:
+        cached_pair = _get_cached_ai_council(sym, st_name)
+        if cached_pair:
+            c_turns, c_eng = cached_pair
+            return c_turns, f"{c_eng} [DBキャッシュ済]"
+
     has_key = bool(load_gemini_cfg().get("api_key"))
     h_str = "\n".join([f"{'ユーザー' if x.get('is_user') else x.get('speaker', '')}: {x.get('text', '')}" for x in (hist or [])[-6:] if "round" not in x])
     reg_lbl = (btc_regime or {}).get("badge", r.get("btc_regime_state", "RISK-ON"))
@@ -1448,32 +1563,23 @@ def generate_crypto_council(r: dict, uq: str = "", hist: list = None, btc_regime
             f"会話履歴:\n{h_str}\n"
             f"今回の入力: {uq if uq else '現物買いの優位性・BTCレジーム影響・実板壁リスク監査合議'}"
         )
-        raw_txt, used_m = call_real_llm_api(sys_p, user_p, expect_json=True)
+        tok_limit = 2048 if is_initial_call else 1536
+        raw_txt, used_m = call_real_llm_api(sys_p, user_p, expect_json=True, max_tokens=tok_limit)
         if raw_txt:
             try:
                 cleaned = re.sub(r"```json|```", "", raw_txt).strip()
                 m = re.search(r"\[.*\]", cleaned, re.DOTALL)
                 parsed = json.loads(m.group(0) if m else cleaned)
                 if isinstance(parsed, list) and parsed:
-                    return parsed, f"🔵 Gemini AI生成クオンツ監査合議（稼働モデル: {used_m}）"
+                    eng_lbl = f"🔵 Gemini AI生成クオンツ監査合議（稼働モデル: {used_m}）"
+                    if is_initial_call:
+                        _save_cached_ai_council(sym, st_name, parsed, eng_lbl)
+                    return parsed, eng_lbl
             except Exception:
                 pass
 
-    wf = r["forward_test"]
-    if uq:
-        turns = [
-            {"speaker": "🔥 IGNIS", "role_label": "短期モメンタム執行 [統計推論]", "tone": "agree", "text": f"ご質問の点について、{sym}/USDTは現在 {r['price_usdt']}（{r['price_jpy']}）です。1回目DCA指値（{fmt_usdt(r.get('dca1_px', r['raw_vwap']))}）での反発確認後に分割エントリーするのが最も期待値が高いです。"},
-            {"speaker": "🛡️ AEGIS", "role_label": "リスク・資金管理 [統計推論]", "tone": "normal", "text": f"現在のBTCレジームは「{reg_lbl}」です。ストップ狩り回避SL {r['sl_usdt']}（{r['sl_jpy']}）を厳守し、+1.0R到達時に保有数量（{fmt_qty(r['qty'])} {sym}）の半分を利確して建値ロックしてください。"},
-        ]
-    else:
-        turns = [
-            {"speaker": "🔥 IGNIS", "role_label": "短期モメンタム執行 [統計推論]", "tone": "agree" if r["diff"] >= 0 else "doubt", "text": f"{sym}/USDTは現在 {r['price_usdt']}（{r['price_jpy']} / 24h {r['diff']:+.2f}%）、対BTC 30m RSは {r['rs_30m']:+.2f}% です。1回目DCA（{fmt_usdt(r.get('dca1_px', r['raw_vwap']))}）への押し目反発確認後に現物買いを執行します。"},
-            {"speaker": "📐 TECHNOS", "role_label": "3階層MTF・実板壁解析 [統計推論]", "tone": "normal", "text": f"週足POC={r['poc_1wk_str']}×日足「{r['ma_align']}」×上値構造「{r['vp_struct']}」。実板状況は「{ob_txt}」で、売り壁手前の {r['tp_usdt']} をTP目標に設定しています。"},
-            {"speaker": "👁️ SENTINEL", "role_label": "BTCレジーム・OI4象限監査 [統計推論]", "tone": "rage" if r.get("btc_guarded") else "doubt", "text": f"BTC市場レジームは「{reg_lbl}」、先物需給は「{oi_lbl}」（FR年率 {r.get('fr_apr', 0):+.1f}%）。推定清算帯 {fmt_usdt(r.get('liq_long_hunt_px', r['raw_sl']))} の外側 {r['sl_usdt']} 割れでは機械的に撤退します。"},
-            {"speaker": "🛡️ AEGIS", "role_label": "スタイル別WF・円予算管理 [統計推論]", "tone": "agree", "text": f"往復コスト{r.get('cost_rate_pct', 0.15)}%反映のWF検証（勝率 {wf['actual_win_rate']}% / PF={wf['profit_factor']} / SQN={wf['sqn']}）から推奨購入数量 {fmt_qty(r['qty'])} {sym}（約¥{r['pos_jpy']:,.0f}）を算出。+1.0R到達時に50%分割利確＋建値ロックを実行します。"},
-            {"speaker": "👑 NEXUS", "role_label": "最終執行裁定統括 [統計推論]", "tone": "normal", "text": f"【{r['exec_grade']}】統合期待度 {r['fusion_expect_pct']}%。{r['dur']} のルールに従い現物LONGで執行します。"},
-        ]
-    return turns, "⚙️ 統計ルールベース自動推論（API未接続時・管理画面からGeminiキー接続でAI対話が有効化されます）"
+    turns = _build_rule_based_council_turns(r, uq=uq, btc_regime=btc_regime)
+    return turns, "⚙️ 統計ルールベース自動推論（API消費ゼロ・ボタンを押すとGemini AI精密合議を実行します）"
 
 
 def _fmt_turn(t: dict) -> str:
@@ -1488,7 +1594,7 @@ def _fmt_turn(t: dict) -> str:
 # =========================================================================
 # 5. カード描画（実板壁・OI4象限・BTCサーキットブレーカー・ワンタップコピー対応）
 # =========================================================================
-def render_crypto_card(r: dict, usdjpy: float, rank: int = None, kp: str = "card", is_focused: bool = False, btc_regime: dict = None):
+def render_crypto_card(r: dict, usdjpy: float, rank: int = None, kp: str = "card", is_focused: bool = False, btc_regime: dict = None, api_saver_mode: bool = True):
     sym = r["symbol"]
     dc = "#10b981" if r["diff"] >= 0 else "#ef4444"
     ds = "+" if r["diff"] > 0 else ""
@@ -1528,7 +1634,7 @@ def render_crypto_card(r: dict, usdjpy: float, rank: int = None, kp: str = "card
     pos_1r = int(np.clip(round(((half_v - rng_lo) / span_rr) * 100.0), 4, 96))
     pos_tp = int(np.clip(round(((tp_v - rng_lo) / span_rr) * 100.0), 4, 96))
 
-    svg_block = build_crypto_intraday_svg(fetch_crypto_5m_cached(sym, 900), r) if is_focused else ""
+    svg_block = build_crypto_intraday_svg(fetch_crypto_5m_cached(sym, 120), r) if is_focused else ""
     card_cls = "rank-card card-btc-guard" if r.get("btc_guarded") else ("rank-card card-dd-fused" if r["has_dd"] else "rank-card")
 
     ob = r.get("orderbook") or {}
@@ -1655,16 +1761,39 @@ def render_crypto_card(r: dict, usdjpy: float, rank: int = None, kp: str = "card
             unsafe_allow_html=True
         )
         ck = f"council_{sym}_{r['style_name']}"
+        header_row = {"round": f"🔥 クオンツ監査合議 【{sym}/USDT】{r['name']} ｜ {r['style_name']}"}
+
         if ck not in st.session_state["council_threads"]:
-            with st.spinner("🔵 5名のクオンツ監査官がリアルタイム合議を生成中..."):
-                turns, eng_st = generate_crypto_council(r, "", hist=[], btc_regime=btc_regime)
-                st.session_state["council_threads"][ck] = [{"round": f"🔥 クオンツ監査合議 【{sym}/USDT】{r['name']} ｜ {r['style_name']}"}] + turns
-                st.session_state["council_meta"][ck] = eng_st
-                sync_lab_to_shared(sym, r, council_turns=turns, persist=True)
+            cached_ai = _get_cached_ai_council(sym, r["style_name"])
+            if cached_ai:
+                c_turns, c_eng = cached_ai
+                st.session_state["council_threads"][ck] = [header_row] + c_turns
+                st.session_state["council_meta"][ck] = f"{c_eng} [DBキャッシュ済]"
+            elif api_saver_mode:
+                rb_turns = _build_rule_based_council_turns(r, uq="", btc_regime=btc_regime)
+                st.session_state["council_threads"][ck] = [header_row] + rb_turns
+                st.session_state["council_meta"][ck] = "🔋 節約モード：統計ルールベース推論表示中（API消費ゼロ）"
+            else:
+                with st.spinner("🔵 5名のクオンツ監査官がリアルタイム合議を生成中..."):
+                    turns, eng_st = generate_crypto_council(r, "", hist=[], btc_regime=btc_regime)
+                    st.session_state["council_threads"][ck] = [header_row] + turns
+                    st.session_state["council_meta"][ck] = eng_st
+                    sync_lab_to_shared(sym, r, council_turns=turns, persist=True)
 
         turns_now = st.session_state["council_threads"][ck]
         eng_st_now = st.session_state["council_meta"].get(ck, "")
-        pill_style = "" if "Gemini AI生成" in eng_st_now else ' style="background:rgba(245,158,11,0.14);border-color:rgba(245,158,11,0.45);color:#fde047;"'
+        is_ai_active = ("Gemini AI生成" in eng_st_now)
+        pill_style = "" if is_ai_active else ' style="background:rgba(245,158,11,0.14);border-color:rgba(245,158,11,0.45);color:#fde047;"'
+
+        if not is_ai_active:
+            if st.button("🧠 Gemini AIで精密合議を生成する", key=f"btn_gen_ai_council_{sym}", use_container_width=True, type="primary"):
+                with st.spinner("🔵 Gemini AI 5名の監査官が精密合議を生成中..."):
+                    ai_turns, ai_eng = generate_crypto_council(r, "", hist=[], btc_regime=btc_regime, force_refresh=True)
+                    st.session_state["council_threads"][ck] = [header_row] + ai_turns
+                    st.session_state["council_meta"][ck] = ai_eng
+                    sync_lab_to_shared(sym, r, council_turns=ai_turns, persist=True)
+                    st.rerun()
+
         st.markdown(
             f'<div class="ai-council-box"><div class="ai-engine-status-pill"{pill_style}>{html.escape(eng_st_now)}</div>'
             f'<div class="council-scroll-window">{"".join(_fmt_turn(t) for t in turns_now)}</div></div>',
@@ -1686,325 +1815,24 @@ def render_crypto_card(r: dict, usdjpy: float, rank: int = None, kp: str = "card
 
 
 # =========================================================================
-# 5.5 新規上場 / IEO（クリプトIPO）専用ビュー描画（100%公式実データ）
-# =========================================================================
-def render_crypto_ipo_section(
-    style: str,
-    usdjpy: float,
-    total_cap_jpy: float,
-    risk_pct: float,
-    active_boosts: set,
-    all_news: list,
-    btc_regime: dict,
-):
-    st.markdown(
-        '<div class="manual-card" style="border-left-color:#a855f7;margin-bottom:8px;">'
-        '<div style="font-size:13.5px;font-weight:800;color:#e9d5ff;">🆕 暗号資産IPO（上場前カウントダウン・新規上場・IEO）実測ターミナル</div>'
-        '<div style="font-size:11px;color:#cbd5e1;margin-top:3px;line-height:1.55;">'
-        'OKX公式銘柄マスタ（<code>preopen</code> / <code>live</code>）およびBybit Pre-Market（<code>PreLaunch</code>）・公式新規上場アナウンスAPIから、推測値一切なしの100%実データで表示します。'
-        '</div></div>',
-        unsafe_allow_html=True,
-    )
-
-    ic1, ic2 = st.columns([2.2, 1.8])
-    ipo_mode = ic1.selectbox(
-        "表示切替",
-        ["📊 上場前カウントダウン＆新規上場トラッカー", "📢 公式上場・IEO / Launchpool速報"],
-        label_visibility="collapsed",
-        key="cdd_ipo_mode_sel",
-    )
-    days_opt = ic2.selectbox(
-        "上場経過期間",
-        [14, 30, 60, 90],
-        index=1,
-        format_func=lambda d: f"上場前 ＋ 直近 {d} 日以内",
-        label_visibility="collapsed",
-        key="cdd_ipo_days_sel",
-    )
-
-    if ipo_mode.startswith("📊"):
-        with st.spinner(f"📡 上場前カウントダウン＆直近{days_opt}日以内の新規上場銘柄を取得中..."):
-            listings = fetch_recent_crypto_listings(max_days=int(days_opt))
-
-        if not listings:
-            st.info(f"上場前および直近 {days_opt} 日以内の新規上場USDT銘柄は検出されませんでした。期間を「60日」または「90日」へ広げてご確認ください。")
-            return
-
-        pre_cnt = sum(1 for x in listings if x.get("is_pre_listing"))
-        live_cnt = len(listings) - pre_cnt
-        st.markdown(
-            f'<div style="font-size:11px;color:#7dd3fc;font-weight:800;margin-bottom:4px;font-family:\'JetBrains Mono\',monospace;">'
-            f'✅ 検出件数: {len(listings)}銘柄（⏳ 上場前: {pre_cnt}件 / 🆕 上場済: {live_cnt}件）</div>',
-            unsafe_allow_html=True,
-        )
-
-        for idx_l, item in enumerate(listings, 1):
-            sym_l = item["symbol"]
-            is_pre = bool(item.get("is_pre_listing"))
-            ex_lbl = str(item.get("exchanges_label") or "OKX Spot")
-            tv_url = f"https://www.tradingview.com/chart/?symbol=OKX%3A{urllib.parse.quote(sym_l)}USDT"
-            okx_url = f"https://www.okx.com/trade-spot/{urllib.parse.quote(sym_l.lower())}-usdt"
-            bybit_url = f"https://www.bybit.com/trade/spot/{urllib.parse.quote(sym_l)}/USDT"
-
-            if is_pre:
-                pm_px = float(item.get("premarket_px") or 0.0)
-                pm_chg = float(item.get("chg_24h") or 0.0)
-                pm_vol = float(item.get("vol_usdt") or 0.0)
-                pm_col = "#10b981" if pm_chg >= 0 else "#ef4444"
-                px_line = (
-                    f'Pre-Market先行価格: <b>{fmt_usdt(pm_px)}</b> <span style="color:#fde047;">({fmt_jpy(pm_px, usdjpy)})</span> '
-                    f'(<span style="color:{pm_col};font-weight:800;">{pm_chg:+.2f}% / 24h</span> ｜ 出来高 ${pm_vol / 1e6:,.2f}M)'
-                    if pm_px > 0
-                    else '現物取引ステータス: <b style="color:#fde047;">上場時刻まで注文板オープン待機中（Pre-Open）</b>'
-                )
-                kpi_right = (
-                    f'<div style="font-size:8.5px;color:#fde047;font-weight:700;">PRE-MARKET</div>'
-                    f'<div style="font-size:14px;font-weight:900;color:#f8fafc;">{fmt_usdt(pm_px)}</div>'
-                    f'<div style="font-size:9px;color:#fde047;">{fmt_jpy(pm_px, usdjpy)}</div>'
-                    if pm_px > 0
-                    else '<div style="font-size:8.5px;color:#f59e0b;font-weight:800;">PRE-LISTING</div>'
-                         '<div style="font-size:13px;font-weight:900;color:#fde047;">上場前待機</div>'
-                         '<div style="font-size:8.8px;color:#94a3b8;">初値形成前</div>'
-                )
-                st.markdown(
-                    f'<div class="rank-card" style="border-left-color:#f59e0b;background:linear-gradient(180deg,#17132b 0%,#070b14 100%)!important;">'
-                    f'<div class="card-top-meta">'
-                    f'<div>'
-                    f'<span class="pill-badge" style="background:#f59e0b;color:#0f172a;border:none;font-weight:900;">PRE #{idx_l}</span>'
-                    f'<span class="pill-badge" style="background:rgba(245,158,11,0.22);border-color:#f59e0b;color:#fde047;font-weight:900;">{html.escape(item["age_badge"])}</span>'
-                    f'<span class="pill-badge" style="color:#38bdf8;font-weight:800;">{html.escape(ex_lbl)}</span>'
-                    f'</div>'
-                    f'<span style="font-size:9.8px;color:#fde047;font-family:\'JetBrains Mono\',monospace;font-weight:700;">上場予定: {html.escape(item["list_jst"])} JST</span>'
-                    f'</div>'
-                    f'<div class="card-hero-row">'
-                    f'<div style="min-width:0;flex:1;">'
-                    f'<div style="font-size:15.5px;font-weight:800;color:#f8fafc;">{sym_l}/USDT <span style="font-size:10.5px;color:#fde047;font-weight:700;">({html.escape(item["phase_lbl"])})</span></div>'
-                    f'<div style="font-size:11px;color:#e2e8f0;margin-top:4px;font-family:\'JetBrains Mono\',monospace;">{px_line}</div>'
-                    f'<div class="ext-link-row" style="margin-top:6px;">'
-                    f'<a class="ext-link-pill" href="{okx_url}" target="_blank">⚡ OKX 上場待機板</a>'
-                    f'<a class="ext-link-pill" href="{bybit_url}" target="_blank">🟡 Bybit 取引画面</a>'
-                    f'<a class="ext-link-pill" href="{tv_url}" target="_blank">📈 TradingView</a>'
-                    f'</div>'
-                    f'</div>'
-                    f'<div class="card-kpi-right">{kpi_right}</div>'
-                    f'</div>'
-                    f'</div>',
-                    unsafe_allow_html=True,
-                )
-                continue
-
-            c24 = float(item["chg_24h"])
-            c24_col = "#10b981" if c24 >= 0 else "#ef4444"
-            sl_pct = item.get("since_list_pct")
-            sl_str = f"{sl_pct:+.2f}%" if sl_pct is not None else "-"
-            sl_col = "#10b981" if (sl_pct is not None and sl_pct >= 0) else "#ef4444"
-            ath_dd = item.get("ath_dd_pct")
-            ath_str = f"{ath_dd:+.2f}%" if ath_dd is not None else "-"
-            vol_u = float(item.get("vol_usdt") or 0.0)
-            vol_jpy = vol_u * usdjpy
-
-            ob_l = item.get("orderbook") or {}
-            ob_badge = ""
-            ob_detail = "実板データ取得範囲外（上位10銘柄のみ深度取得）"
-            if ob_l.get("valid"):
-                sp_p = float(ob_l.get("spread_pct", 0.0))
-                imb_p = float(ob_l.get("imbalance_pct", 0.0))
-                sp_col = "#ef4444" if sp_p >= 0.35 else ("#fde047" if sp_p >= 0.15 else "#10b981")
-                ob_badge = f'<span class="pill-badge" style="color:{sp_col};">板SP {sp_p:.2f}%</span>'
-                ob_detail = (
-                    f"板不均衡=<b>{imb_p:+.1f}%</b> ｜ スプレッド=<b>{sp_p:.3f}%</b> ｜ "
-                    f"買壁=<b>{fmt_usdt(ob_l.get('bid_wall_px', 0))}</b> (${ob_l.get('bid_wall_usd', 0) / 1e3:,.0f}k) ｜ "
-                    f"売壁=<b>{fmt_usdt(ob_l.get('ask_wall_px', 0))}</b> (${ob_l.get('ask_wall_usd', 0) / 1e3:,.0f}k)"
-                )
-
-            drv_l = item.get("deriv") or {}
-            drv_badge = ""
-            drv_detail = "先物（SWAP/Perp）未上場または現物専売"
-            if drv_l.get("valid"):
-                fr_v = float(drv_l.get("funding_rate_pct", 0.0))
-                oi_v = float(drv_l.get("oi_usd", 0.0))
-                drv_badge = f'<span class="pill-badge" style="color:{drv_l.get("edge_color", "#38bdf8")};">先物あり FR {fr_v:+.3f}%</span>'
-                drv_detail = f"先物建玉(OI)=<b>${oi_v:,.0f}</b> ｜ FR=<b>{fr_v:+.4f}%</b> ｜ {html.escape(drv_l.get('edge_label', ''))}"
-
-            st.markdown(
-                f'<div class="rank-card" style="border-left-color:{item["phase_col"]};">'
-                f'<div class="card-top-meta">'
-                f'<div>'
-                f'<span class="pill-badge" style="background:#a855f7;color:#fff;border:none;font-weight:900;">NEW #{idx_l}</span>'
-                f'<span class="pill-badge" style="color:#fde047;font-weight:800;">{html.escape(item["age_badge"])}</span>'
-                f'<span class="pill-badge" style="color:{item["phase_col"]};font-weight:800;">{html.escape(item["phase_lbl"])}</span>'
-                f'{ob_badge}{drv_badge}'
-                f'</div>'
-                f'<span style="font-size:9.8px;color:#94a3b8;font-family:\'JetBrains Mono\',monospace;">上場: {html.escape(item["list_jst"])} JST</span>'
-                f'</div>'
-                f'<div class="card-hero-row">'
-                f'<div style="min-width:0;flex:1;">'
-                f'<div style="font-size:15.5px;font-weight:800;color:#f8fafc;">{sym_l}/USDT <span style="font-size:10.5px;color:#94a3b8;font-weight:600;">({html.escape(ex_lbl)} 新規上場)</span></div>'
-                f'<div style="font-size:11.2px;color:#e2e8f0;margin-top:3px;font-family:\'JetBrains Mono\',monospace;">現在値: <b>{fmt_usdt(item["curr_px"])}</b> <span style="color:#fde047;">({fmt_jpy(item["curr_px"], usdjpy)})</span> (<span style="color:{c24_col};font-weight:800;">{c24:+.2f}% / 24h</span>)</div>'
-                f'</div>'
-                f'<div class="card-kpi-right">'
-                f'<div style="font-size:8.5px;color:#94a3b8;font-weight:700;">初日始値比</div>'
-                f'<div style="font-size:14.5px;font-weight:900;color:{sl_col};">{sl_str}</div>'
-                f'<div style="font-size:9px;color:#94a3b8;">ATH比 <b style="color:#fca5a5;">{ath_str}</b></div>'
-                f'</div>'
-                f'</div>'
-                f'<div class="card-action-grid">'
-                f'<div class="card-action-cell"><div class="card-action-lbl">① 上場初日始値</div><div class="card-action-val" style="color:#cbd5e1;">{fmt_usdt(item["init_open"])}</div></div>'
-                f'<div class="card-action-cell"><div class="card-action-lbl">② 上場来高値(ATH)</div><div class="card-action-val" style="color:#fde047;">{fmt_usdt(item["ath_px"])}</div></div>'
-                f'<div class="card-action-cell"><div class="card-action-lbl">③ 上場来安値(ATL)</div><div class="card-action-val" style="color:#38bdf8;">{fmt_usdt(item["atl_px"])}</div></div>'
-                f'<div class="card-action-cell"><div class="card-action-lbl">④ 24h売買代金</div><div class="card-action-val" style="color:#10b981;">${vol_u / 1e6:,.2f}M<br><span style="font-size:8.5px;color:#94a3b8;">(¥{vol_jpy / 1e8:,.2f}億)</span></div></div>'
-                f'</div>'
-                f'<details class="quant-detail-drawer"><summary>📂 実板スプレッド・壁・先物需給・公式チャートリンクを展開</summary>'
-                f'<div style="font-size:11px;color:#cbd5e1;margin-top:6px;line-height:1.62;">'
-                f'<b>■ 実板オーダーブック:</b> {ob_detail}<br>'
-                f'<b>■ 先物デリバティブ:</b> {drv_detail}<br>'
-                f'<div class="ext-link-row">'
-                f'<a class="ext-link-pill" href="{tv_url}" target="_blank">📈 TradingView</a>'
-                f'<a class="ext-link-pill" href="{okx_url}" target="_blank">⚡ OKX 現物板</a>'
-                f'</div></div></details>'
-                f'</div>',
-                unsafe_allow_html=True,
-            )
-
-            st.markdown('<div class="card-action-dock-marker"></div>', unsafe_allow_html=True)
-            ib1, ib2, ib3, ib4 = st.columns(4)
-            with ib1:
-                if st.button("📊 ガイド・合議", key=f"btn_ipo_foc_{sym_l}", use_container_width=True, type="primary"):
-                    with st.spinner(f"📡 {sym_l}/USDT を精密解析中..."):
-                        btc_5m_tmp = fetch_crypto_5m_cached("BTC", 900)
-                        full_it = analyze_crypto_symbol(
-                            sym_l, style, usdjpy, btc_5m_tmp,
-                            total_cap_jpy, risk_pct, active_boosts, all_news,
-                            btc_regime=btc_regime, with_orderbook=True,
-                        )
-                    if full_it:
-                        st.session_state["focused_crypto_item"] = full_it
-                        st.session_state["scroll_top_trig"] = int(time.time() * 1000)
-                        st.rerun()
-                    else:
-                        st.warning(f"⚠️ {sym_l} は上場直後のため解析に必要なローソク足本数がまだ不足しています。DEEP DIVEをお試しください。")
-            with ib2:
-                if st.button("🔥 DEEP DIVE", key=f"btn_ipo_dd_{sym_l}", use_container_width=True):
-                    st.session_state["dd_target_symbol"] = sym_l
-                    st.session_state["dd_target_style"] = get_style_spec(style)["pfx"]
-                    st.session_state["navigation_page"] = "DEEP_DIVE"
-                    st.session_state["scroll_top_trig"] = int(time.time() * 1000)
-                    st.rerun()
-            with ib3:
-                wl = st.session_state["watchlist"]
-                w_lbl = "✅ 監視中" if sym_l in wl else "⭐ 監視"
-                if st.button(w_lbl, key=f"btn_ipo_wl_{sym_l}", use_container_width=True):
-                    if sym_l in wl:
-                        del wl[sym_l]
-                    else:
-                        btc_5m_tmp = fetch_crypto_5m_cached("BTC", 900)
-                        full_it = analyze_crypto_symbol(
-                            sym_l, style, usdjpy, btc_5m_tmp,
-                            total_cap_jpy, risk_pct, active_boosts, all_news,
-                            btc_regime=btc_regime, with_orderbook=False,
-                        )
-                        if full_it:
-                            wl[sym_l] = full_it
-                    save_watchlist(cu_active, wl)
-                    st.rerun()
-            with ib4:
-                if st.button("📓 日誌", key=f"btn_ipo_jrn_{sym_l}", use_container_width=True):
-                    c_px = float(item["curr_px"])
-                    sl_est = round_crypto_px(c_px * 0.92)
-                    tp_est = round_crypto_px(c_px * 1.16)
-                    q_est = max(0.0001, (total_cap_jpy * (risk_pct / 100.0)) / max((c_px - sl_est) * usdjpy, 1.0))
-                    jl = load_trade_journal(cu_active)
-                    jl.insert(0, {
-                        "id": hashlib.md5(f"{sym_l}_{time.time_ns()}".encode()).hexdigest()[:10],
-                        "created_at": now_jst().strftime("%Y-%m-%d %H:%M"),
-                        "symbol": sym_l,
-                        "name": f"{sym_l} (New Listing)",
-                        "style": get_style_spec(style)["pfx"],
-                        "entry_usdt": c_px,
-                        "tp_usdt": tp_est,
-                        "sl_usdt": sl_est,
-                        "qty": q_est,
-                        "usdjpy": usdjpy,
-                        "status": "OPEN",
-                        "exit_usdt": None,
-                        "pnl_jpy": 0.0,
-                        "pnl_pct": 0.0,
-                        "ai_feedback": "",
-                    })
-                    save_trade_journal(cu_active, jl)
-                    st.toast(f"✅ 新規上場 {sym_l}/USDT をトレード日誌に記録しました")
-    else:
-        with st.spinner("📡 Bybit公式 新規上場・IEO・Launchpoolアナウンスを取得中..."):
-            anns = fetch_crypto_ipo_announcements()
-
-        if not anns:
-            st.info("現在取得できる公式新規上場アナウンスはありません。")
-            return
-
-        for idx_a, ann in enumerate(anns):
-            tk = ann.get("ticker", "")
-            tags_html = "".join(f'<span class="pill-badge">{html.escape(t)}</span>' for t in ann.get("tags", []))
-            st.markdown(
-                f'<div class="rank-card" style="border-left-color:{ann["color"]};">'
-                f'<div class="card-top-meta">'
-                f'<div>'
-                f'<span class="pill-badge" style="color:{ann["color"]};font-weight:900;">{html.escape(ann["category"])}</span>'
-                f'<span class="pill-badge">{html.escape(ann["age_label"])}</span>'
-                f'{tags_html}'
-                f'</div>'
-                f'<span style="font-size:9.8px;color:#94a3b8;font-family:\'JetBrains Mono\',monospace;">{html.escape(ann["pub_jst"])}</span>'
-                f'</div>'
-                f'<div style="font-size:14px;font-weight:800;margin-top:3px;">'
-                f'<a href="{html.escape(ann["url"])}" target="_blank" style="color:#f8fafc;text-decoration:none;">{html.escape(ann["title"])} ↗</a>'
-                f'</div>'
-                f'<div style="font-size:11px;color:#94a3b8;margin-top:4px;line-height:1.5;">{html.escape(ann["desc"])}</div>'
-                f'</div>',
-                unsafe_allow_html=True,
-            )
-            if tk:
-                ac1, ac2 = st.columns(2)
-                if ac1.button(f"🔍 {tk} を詳細診断", key=f"btn_ann_diag_{idx_a}_{tk}", use_container_width=True):
-                    with st.spinner(f"📡 {tk}/USDT を解析中..."):
-                        btc_5m_tmp = fetch_crypto_5m_cached("BTC", 900)
-                        found = analyze_crypto_symbol(
-                            tk, style, usdjpy, btc_5m_tmp,
-                            total_cap_jpy, risk_pct, active_boosts, all_news,
-                            btc_regime=btc_regime, with_orderbook=True,
-                        )
-                    if found:
-                        st.session_state["focused_crypto_item"] = found
-                        st.session_state["scroll_top_trig"] = int(time.time() * 1000)
-                        st.rerun()
-                    else:
-                        st.info(f"ℹ️ `{tk}` は上場前（Pre-Market / IEO募集段階）のため現物チャートの取引開始後に解析できます。")
-                if ac2.button(f"🔥 {tk} DEEP DIVE", key=f"btn_ann_dd_{idx_a}_{tk}", use_container_width=True):
-                    st.session_state["dd_target_symbol"] = tk
-                    st.session_state["dd_target_style"] = get_style_spec(style)["pfx"]
-                    st.session_state["navigation_page"] = "DEEP_DIVE"
-                    st.session_state["scroll_top_trig"] = int(time.time() * 1000)
-                    st.rerun()
-
-
-# =========================================================================
 # 6. 公式説明書ページ（クリプト用語＆アルゴリズム辞典 v4.5）
 # =========================================================================
 def render_crypto_manual_page():
-    st.markdown('<div class="glass-header" style="border-left:4px solid #38bdf8;"><div style="font-size:18px;font-weight:800;color:#f8fafc;">📖 YAMASHISHI CRYPTO LAB v4.5 公式説明書・用語辞典</div><div style="font-size:11.5px;color:#94a3b8;margin-top:4px;">急騰急落リロック予測・BTCサーキットブレーカー・先物OI4象限・実板壁・クリプトIPOの実戦活用法を解説します。</div></div>', unsafe_allow_html=True)
+    st.markdown('<div class="glass-header" style="border-left:4px solid #38bdf8;"><div style="font-size:18px;font-weight:800;color:#f8fafc;">📖 YAMASHISHI CRYPTO LAB v4.5 公式説明書・用語辞典</div><div style="font-size:11.5px;color:#94a3b8;margin-top:4px;">急騰急落リロック予測・BTCサーキットブレーカー・先物OI4象限・実板壁・非定常モンテカルロの実戦活用法を解説します。</div></div>', unsafe_allow_html=True)
     if st.button("⬅️ メイン画面に戻る", key="cman_back_top", use_container_width=True, type="primary"):
         st.session_state["navigation_page"] = "TOP"
         st.session_state["scroll_top_trig"] = int(time.time() * 1000)
         st.rerun()
 
-    q_kw = st.text_input("🔍 用語検索 (例: IPO, 上場前, 新規上場, 急騰, リロック, BTC, OI, 4象限, 板壁, Grade, VWAP, 清算)", placeholder="キーワードで絞り込み...").strip().lower()
+    q_kw = st.text_input("🔍 用語検索 (例: 急騰, リロック, BTC, OI, 4象限, 板壁, Grade, VWAP, 清算)", placeholder="キーワードで絞り込み...").strip().lower()
     sections = [
-        ("🆕 暗号資産IPO（上場前カウントダウン・Pre-Market・新規上場トラッカー）", "OKX公式マスタのpreopen（上場前カウントダウン）とlive（新規上場）、およびBybit Pre-Market（PreLaunch先行取引）から100%実データで表示します。上場直後は初期エアドロップ・VC売りが集中するため、ATHから-45%以上の調整一巡後やVWAP定着後の押し目を狙うのが定石です。"),
         ("⚡ 急騰・急落リアルタイムリロック（Shock & Breakout Detector）", "直近15分の騰落率（Zスコア±2.2超または±1.8%超）や出来高急増（2.8倍超）を検知すると、従来の平時平均回帰モードを自動解除します。最新1分足価格を起点に指数減衰モメンタム曲線と直近清算マグネット帯への吸い寄せ（Magnet Pull）へ即座に切り替え、予測帯の幅も瞬間ボラに応じて拡張します。"),
         ("🛡️ BTCレジーム・サーキットブレーカー（RISK-ON / CAUTION / CRASH GUARD）", "暗号資産ではBTCが1時間で-1.8%超急落またはVWAPを大きく割り込むと、アルトコインの個別テクニカルが無効化され連鎖暴落します。CRASH GUARD発動時は全アルトのグレードを強制的にGrade-C（買い待機）へ引き下げ、推奨ロットを自動半減して資産を守ります。"),
         ("📊 先物需給4象限（価格変化 × 未決済建玉OI変化 × FR年率）", "価格とOI（未決済建玉）の組み合わせから資金の質を判定します。『価格↑×OI↑』は新規ロング流入の本物トレンド、『価格↑×OI↓』はショートカバー主体のため飛びつき警戒、『価格↓×OI↑』は新規ショート蓄積で底打ち反発時の特大スクイーズ燃料になります。"),
         ("🧱 実板オーダーブック解析（Orderbook Imbalance & 最強買壁/売壁）", "取引所の現物板（±1.5%圏内）から買い注文総額と売り注文総額の不均衡率を計算し、最も厚い買い壁（Support Wall）と売り壁（Resistance Wall）を特定します。売り壁の直下にTPを自動調整し、買い壁・清算狩り帯の外側にSLを逃がしてストップ狩りを回避します。"),
         ("🟢 Grade-A / B / C 執行品質グレード", "5つの定量条件（UTC当日VWAP＆日足MA25上・効率性ER・CLV資金フロー・出来高RVOL・上ヒゲ拒絶圧力）とBTCレジーム・WF検証結果から総合判定します。Grade-A（5/5）が最も押し目買いが機能しやすい状態です。"),
-        ("🧲 推定清算帯（ATR適応型 Liquidation Magnet Zone）", "直近24時間のスイング高値・安値から、銘柄ごとのATRボラティリティに応じた強制ロスカット集中価格帯を動的計算します。下側の推定清算帯は下ヒゲ狩り後の絶好の現物2回目DCA指値候補になります。"),
-        ("🛒 現物2段階DCA押し目買い ＆ +1.0R半分利確", "高値掴みを防ぐため、1回目（VWAP付近50%）＋2回目（推定清算帯/買壁付近50%）の分割指値買いと、+1.0R到達時の50%利確＋建値ロックを推奨しています。国内取引所を使う場合はスプレッドの広い「販売所」ではなく必ず「板取引（取引所）」を利用してください。"),
+        ("🧲 清算マグネット帯（Liquidation Magnet Zone）", "直近24時間のスイング高値・安値から、先物レバレッジ50倍勢（約2%幅）の強制ロスカット注文が溜まっている価格帯を自動計算します。下側の清算帯は下ヒゲ狩り後の絶好の現物2回目DCA指値候補になります。"),
+        ("🛒 現物2段階DCA押し目買い ＆ +1.0R半分利確", "高値掴みを防ぐため、1回目（VWAP付近50%）＋2回目（清算狩り帯/買壁付近50%）の分割指値買いと、+1.0R到達時の50%利確＋建値ロックを推奨しています。国内取引所を使う場合はスプレッドの広い「販売所」ではなく必ず「板取引（取引所）」を利用してください。"),
     ]
     for title_s, desc_s in sections:
         if not q_kw or q_kw in title_s.lower() or q_kw in desc_s.lower():
@@ -2030,7 +1858,6 @@ for k, v in {
     if k not in st.session_state:
         st.session_state[k] = v
 
-# 全画面遷移後にページ最上部から必ず表示させる強制スクロールJSを発火
 inject_force_scroll_top_js(st.session_state.get("scroll_top_trig", 0))
 
 if st.session_state.get("navigation_page") != "DEEP_DIVE":
@@ -2093,6 +1920,12 @@ with st.sidebar:
         if not ac_b:
             ac_b = {"core_vol", "core_inst", "core_mom"}
 
+        api_saver_mode = st.checkbox(
+            "🔋 節約モード：AI合議はボタン押下時のみ生成する",
+            value=bool(user_prefs.get("api_saver_mode", True)),
+            key="chk_crypto_api_saver_mode",
+        )
+
     with st.expander("💰 資金管理＆選抜フィルタ", expanded=False):
         total_capital_jpy = st.number_input("総投資資金 (円)", min_value=10000, max_value=1000000000, value=int(user_prefs.get("total_capital_jpy", 1000000)), step=50000)
         risk_tolerance_pct = st.slider("1トレード許容リスク (%)", 0.5, 5.0, float(user_prefs.get("risk_tolerance_pct", 2.0)), 0.5)
@@ -2103,7 +1936,8 @@ with st.sidebar:
         "active_boosts": sorted(list(ac_b)),
         "total_capital_jpy": int(total_capital_jpy),
         "risk_tolerance_pct": float(risk_tolerance_pct),
-        "survival_cut_pct": int(survival_cut_pct)
+        "survival_cut_pct": int(survival_cut_pct),
+        "api_saver_mode": bool(api_saver_mode),
     }
     if new_prefs != user_prefs:
         save_user_prefs(cu_active, new_prefs)
@@ -2179,19 +2013,64 @@ if nav_page == "ADMIN" and ADMIN_EMAIL and cu_active == ADMIN_EMAIL.strip().lowe
 
 
 # =========================================================================
-# 9. TOPメイン画面（CRYPTO LAB v4.5）
+# 9. TOPメイン画面 ＆ フォーカス画面（CRYPTO LAB v4.5）
 # =========================================================================
-usdjpy, usdjpy_diff = fetch_usdjpy_rate()
-fng = fetch_fear_and_greed()
-all_news = fetch_crypto_news_feed("")
+foc_item = st.session_state.get("focused_crypto_item")
+
+# フォーカス表示中はTOP28銘柄フルスキャンを実行せず軽量マクロ＋対象銘柄25秒キャッシュのみで即応答
+if foc_item:
+    f_sym = foc_item["symbol"]
+    with ThreadPoolExecutor(max_workers=3) as ex_foc:
+        f_fx = ex_foc.submit(fetch_usdjpy_rate)
+        f_fng = ex_foc.submit(fetch_fear_and_greed)
+        f_btc = ex_foc.submit(fetch_crypto_5m_cached, "BTC", 300)
+        usdjpy, usdjpy_diff = f_fx.result()
+        fng = f_fng.result()
+        btc_5m_foc = f_btc.result()
+
+    btc_regime = compute_btc_market_regime(btc_5m_foc)
+    sess_info = get_crypto_session_regime()
+
+    top_c1, top_c2 = st.columns([3.2, 1.3])
+    top_c1.markdown("### 🔵 暗号資産 詳細・実板壁・5名監査官合議フォーカス")
+    if top_c2.button("🔄 最新データ再取得", key=f"btn_refresh_foc_{f_sym}", use_container_width=True):
+        fetch_focused_crypto_detail.clear()
+        st.rerun()
+
+    with st.spinner(f"📡 {f_sym}/USDT の実板オーダーブック壁・OI4象限・コンフルエンスを精密解析中..."):
+        latest_match = fetch_focused_crypto_detail(
+            f_sym, investment_style, usdjpy,
+            float(total_capital_jpy), float(risk_tolerance_pct),
+            tuple(sorted(list(ac_b)))
+        ) or foc_item
+
+    render_crypto_card(
+        latest_match, usdjpy, kp="foc", is_focused=True,
+        btc_regime=btc_regime, api_saver_mode=api_saver_mode
+    )
+    st.stop()
+
+
+# TOP一覧画面：為替・F&G・ニュース速報を並列取得
+with ThreadPoolExecutor(max_workers=3) as ex_top:
+    f_fx = ex_top.submit(fetch_usdjpy_rate)
+    f_fng = ex_top.submit(fetch_fear_and_greed)
+    f_news = ex_top.submit(fetch_crypto_news_feed, "")
+    usdjpy, usdjpy_diff = f_fx.result()
+    fng = f_fng.result()
+    all_news = f_news.result()
+
 sess_info = get_crypto_session_regime()
 
 with st.spinner("⚛️ 2段階高速スキャン・BTCレジーム・先物OI4象限・スタイル別WF検証を実行中..."):
-    all_crypto_raw, scan_meta = scan_crypto_universe(
+    all_crypto_base, scan_meta = scan_crypto_universe(
         investment_style, usdjpy, float(total_capital_jpy), float(risk_tolerance_pct), tuple(sorted(list(ac_b)))
     )
 
-btc_regime = scan_meta.get("btc_regime") or compute_btc_market_regime(fetch_crypto_5m_cached("BTC", 900))
+# キャッシュ済みユニバースへニュース速報オーバーレイだけをミリ秒単位で適用
+all_crypto_raw = _apply_crypto_news_overlay_fast(all_crypto_base, all_news)
+
+btc_regime = scan_meta.get("btc_regime") or compute_btc_market_regime(fetch_crypto_5m_cached("BTC", 300))
 cut_n = max(5, int(round(len(all_crypto_raw) * (survival_cut_pct / 100.0))))
 all_crypto = all_crypto_raw[:cut_n]
 
@@ -2246,32 +2125,17 @@ if all_news:
         st.session_state["scroll_top_trig"] = int(time.time() * 1000)
         st.rerun()
 
-foc_item = st.session_state.get("focused_crypto_item")
-if foc_item:
-    f_sym = foc_item["symbol"]
-    with st.spinner(f"📡 {f_sym}/USDT の実板オーダーブック壁・OI4象限・コンフルエンスを精密解析中..."):
-        btc_5m_foc = fetch_crypto_5m_cached("BTC", 900)
-        latest_match = analyze_crypto_symbol(
-            f_sym, investment_style, usdjpy, btc_5m_foc,
-            float(total_capital_jpy), float(risk_tolerance_pct), ac_b, all_news,
-            btc_regime=btc_regime, with_orderbook=True
-        ) or next((x for x in all_crypto_raw if x["symbol"] == f_sym), foc_item)
-    st.markdown("### 🔵 暗号資産 詳細・実板壁・5名監査官合議フォーカス")
-    render_crypto_card(latest_match, usdjpy, kp="foc", is_focused=True, btc_regime=btc_regime)
-    st.stop()
-
 sc1, sc2 = st.columns([3.8, 1.0])
 in_q = sc1.text_input("ティッカー検索", placeholder="ティッカー入力 (例: BTC / SOL / PEPE / SUI / TAO)", label_visibility="collapsed")
 if sc2.button("🔍 診断", use_container_width=True) and in_q.strip():
     q_sym = normalize_symbol(in_q)
     found = next((x for x in all_crypto_raw if x["symbol"] == q_sym), None)
     if not found:
-        with st.spinner(f"📡 {q_sym}/USDT の3階層MTF＆実板データを解析中..."):
-            btc_5m_tmp = fetch_crypto_5m_cached("BTC", 900)
-            found = analyze_crypto_symbol(
-                q_sym, investment_style, usdjpy, btc_5m_tmp,
-                float(total_capital_jpy), float(risk_tolerance_pct), ac_b, all_news,
-                btc_regime=btc_regime, with_orderbook=True
+        with st.spinner(f"📡 {q_sym}/USDT の3階層MTF＆実板データを並列解析中..."):
+            found = fetch_focused_crypto_detail(
+                q_sym, investment_style, usdjpy,
+                float(total_capital_jpy), float(risk_tolerance_pct),
+                tuple(sorted(list(ac_b)))
             )
     if found:
         st.session_state["focused_crypto_item"] = found
@@ -2292,7 +2156,6 @@ if sec_pills:
 
 cats = [
     "🏆 総合TOP5",
-    "🆕 新規上場 / IEO",
     "🔥 出来高＆モメンタムTOP10",
     "🏦 CLV資金フロー＆対BTC強気TOP10",
     "🚨 クリプト速報ニュース",
@@ -2313,18 +2176,13 @@ if sel_cat != prev_cat:
 
 if sel_cat == "🏆 総合TOP5":
     for idx, r in enumerate(all_crypto[:5], 1):
-        render_crypto_card(r, usdjpy, rank=idx, kp="top5", btc_regime=btc_regime)
-elif sel_cat == "🆕 新規上場 / IEO":
-    render_crypto_ipo_section(
-        investment_style, usdjpy, float(total_capital_jpy), float(risk_tolerance_pct),
-        ac_b, all_news, btc_regime
-    )
+        render_crypto_card(r, usdjpy, rank=idx, kp="top5", btc_regime=btc_regime, api_saver_mode=api_saver_mode)
 elif sel_cat == "🔥 出来高＆モメンタムTOP10":
     for idx, r in enumerate(sorted(all_crypto, key=lambda x: x["rvol"] * 10 + x["diff"], reverse=True)[:10], 1):
-        render_crypto_card(r, usdjpy, rank=idx, kp="mom", btc_regime=btc_regime)
+        render_crypto_card(r, usdjpy, rank=idx, kp="mom", btc_regime=btc_regime, api_saver_mode=api_saver_mode)
 elif sel_cat == "🏦 CLV資金フロー＆対BTC強気TOP10":
     for idx, r in enumerate(sorted(all_crypto, key=lambda x: x["ofi_z"] * 10 + x["rs_30m"], reverse=True)[:10], 1):
-        render_crypto_card(r, usdjpy, rank=idx, kp="flow", btc_regime=btc_regime)
+        render_crypto_card(r, usdjpy, rank=idx, kp="flow", btc_regime=btc_regime, api_saver_mode=api_saver_mode)
 elif sel_cat == "🚨 クリプト速報ニュース":
     for n in all_news:
         sc = "#10b981" if n["sent"] == "POS" else ("#ef4444" if n["sent"] == "NEG" else "#94a3b8")
@@ -2355,7 +2213,7 @@ elif sel_cat == "📋 監視シート":
         st.info("監視中の暗号資産はまだありません。各カードの『⭐ 監視』から追加できます。")
     for sym_k, item_v in list(wl.items()):
         latest_v = next((x for x in all_crypto_raw if x["symbol"] == sym_k), item_v)
-        render_crypto_card(latest_v, usdjpy, kp=f"wl_{sym_k}", btc_regime=btc_regime)
+        render_crypto_card(latest_v, usdjpy, kp=f"wl_{sym_k}", btc_regime=btc_regime, api_saver_mode=api_saver_mode)
 elif sel_cat == "📓 トレード日誌＆AI監査":
     j_entries = load_trade_journal(cu_active)
     if not j_entries:
@@ -2401,7 +2259,7 @@ elif sel_cat == "📓 トレード日誌＆AI監査":
 elif sel_cat.startswith("📂 "):
     tgt_g = sel_cat.replace("📂 ", "")
     for idx, r in enumerate([x for x in all_crypto if x["genre"] == tgt_g], 1):
-        render_crypto_card(r, usdjpy, rank=idx, kp=f"g_{tgt_g}", btc_regime=btc_regime)
+        render_crypto_card(r, usdjpy, rank=idx, kp=f"g_{tgt_g}", btc_regime=btc_regime, api_saver_mode=api_saver_mode)
 
 st.markdown(
     '<div class="disclaimer-banner"><b>⚖️ 重要免責事項</b><br>'
