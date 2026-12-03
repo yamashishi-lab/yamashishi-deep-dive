@@ -10,6 +10,15 @@ from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
 
+try:
+    import requests
+    from requests.adapters import HTTPAdapter
+    _HAS_REQUESTS = True
+except Exception:
+    requests = None
+    HTTPAdapter = None
+    _HAS_REQUESTS = False
+
 JST = timezone(timedelta(hours=9))
 UTC = timezone.utc
 
@@ -80,7 +89,94 @@ def inject_force_scroll_top_js(trig_ts: int):
 
 
 # =========================================================================
-# 1. エラーログ ＆ シークレット・永続化基盤 (SQLite + Supabase サーキットブレーカー)
+# 0.5 HTTPコネクションプーリング（Keep-Alive + gzip + urllibフォールバック）
+# =========================================================================
+class HttpStatusError(Exception):
+    """requests / urllib 共通のHTTPステータス例外"""
+    def __init__(self, code: int, body: str = "", reason: str = ""):
+        self.code = int(code)
+        self.body = str(body or "")
+        self.reason = str(reason or f"HTTP {code}")
+        super().__init__(f"HTTP {self.code}: {self.reason}")
+
+
+@st.cache_resource
+def _get_pooled_http_session():
+    if not _HAS_REQUESTS:
+        return None
+    sess = requests.Session()
+    adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32, max_retries=0)
+    sess.mount("https://", adapter)
+    sess.mount("http://", adapter)
+    sess.headers.update({
+        "Accept-Encoding": "gzip, deflate",
+        "Connection": "keep-alive",
+    })
+    return sess
+
+
+def http_get_bytes(url: str, headers: dict = None, timeout: float = 4.5) -> bytes:
+    req_headers = {"User-Agent": "YamashishiCryptoLab/4.5"}
+    if isinstance(headers, dict):
+        req_headers.update(headers)
+    sess = _get_pooled_http_session()
+    if sess is not None:
+        try:
+            resp = sess.get(url, headers=req_headers, timeout=timeout)
+            if resp.status_code >= 400:
+                raise HttpStatusError(resp.status_code, resp.text, resp.reason)
+            return resp.content
+        except HttpStatusError:
+            raise
+        except Exception:
+            pass
+    req = urllib.request.Request(url, headers=req_headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as he:
+        err_body = ""
+        try:
+            err_body = he.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        raise HttpStatusError(he.code, err_body, str(he.reason)) from he
+
+
+def http_post_json(url: str, payload: dict, headers: dict = None, timeout: float = 12.0) -> tuple:
+    req_headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "YamashishiCryptoLab/4.5",
+    }
+    if isinstance(headers, dict):
+        req_headers.update(headers)
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    sess = _get_pooled_http_session()
+    if sess is not None:
+        try:
+            resp = sess.post(url, data=body_bytes, headers=req_headers, timeout=timeout)
+            if resp.status_code >= 400:
+                raise HttpStatusError(resp.status_code, resp.text, resp.reason)
+            return resp.status_code, resp.content
+        except HttpStatusError:
+            raise
+        except Exception:
+            pass
+    req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=timeout) as resp:
+            return int(getattr(resp, "status", 200)), resp.read()
+    except urllib.error.HTTPError as he:
+        err_body = ""
+        try:
+            err_body = he.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        raise HttpStatusError(he.code, err_body, str(he.reason)) from he
+
+
+# =========================================================================
+# 1. エラーログ ＆ シークレット・永続化基盤 (SQLite + Supabase 一括プリフェッチ)
 # =========================================================================
 _ERROR_LOCK = threading.RLock()
 _IN_ERROR_LOGGING = threading.local()
@@ -91,6 +187,7 @@ DB_SQLITE_PATH = "yamashishi_crypto_core.db"
 _DB_LOCK = threading.RLock()
 _MEM_CACHE = {}
 _MEM_HASH_CACHE = {}
+_PREFETCHED_KEYS = set()
 _SUPABASE_CB_UNTIL = 0.0  # Supabase通信失敗時のサーキットブレーカー解除時刻
 
 
@@ -156,22 +253,20 @@ def _supabase_rest_get(key: str):
         return False, None
     try:
         q_url = f"{sb_url}/rest/v1/kv_store?key=eq.{urllib.parse.quote(str(key), safe='')}&select=val&limit=1"
-        req = urllib.request.Request(
+        raw = http_get_bytes(
             q_url,
             headers={
                 "apikey": sb_key,
                 "Authorization": f"Bearer {sb_key}",
                 "Accept": "application/json",
-                "User-Agent": "YamashishiCryptoLab/4.5"
             },
-            method="GET"
+            timeout=2.5
         )
-        with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=2.5) as resp:
-            rows = json.loads(resp.read().decode("utf-8"))
-            if isinstance(rows, list) and len(rows) > 0:
-                raw_val = rows[0].get("val")
-                parsed = json.loads(raw_val) if isinstance(raw_val, str) else raw_val
-                return True, parsed
+        rows = json.loads(raw.decode("utf-8"))
+        if isinstance(rows, list) and len(rows) > 0:
+            raw_val = rows[0].get("val")
+            parsed = json.loads(raw_val) if isinstance(raw_val, str) else raw_val
+            return True, parsed
     except Exception:
         _SUPABASE_CB_UNTIL = time.time() + 60.0
     return False, None
@@ -184,28 +279,94 @@ def _supabase_rest_upsert(key: str, val) -> bool:
         return False
     try:
         u_url = f"{sb_url}/rest/v1/kv_store?on_conflict=key"
-        payload = json.dumps({
-            "key": str(key),
-            "val": json.dumps(val, ensure_ascii=False),
-            "updated_at": datetime.now(timezone.utc).isoformat()
-        }, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
+        status_code, _ = http_post_json(
             u_url,
-            data=payload,
+            {
+                "key": str(key),
+                "val": json.dumps(val, ensure_ascii=False),
+                "updated_at": datetime.now(timezone.utc).isoformat()
+            },
             headers={
                 "apikey": sb_key,
                 "Authorization": f"Bearer {sb_key}",
-                "Content-Type": "application/json",
                 "Prefer": "resolution=merge-duplicates,return=minimal",
-                "User-Agent": "YamashishiCryptoLab/4.5"
             },
-            method="POST"
+            timeout=3.0
         )
-        with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=3.0) as resp:
-            return 200 <= int(getattr(resp, "status", 200)) < 300
+        return 200 <= int(status_code) < 300
     except Exception:
         _SUPABASE_CB_UNTIL = time.time() + 60.0
         return False
+
+
+def db_prefetch_keys(keys: list):
+    """Supabase利用時に複数キーを1回の ?key=in.(...) RESTリクエストで一括取得しメモリ＆SQLiteへ展開"""
+    global _SUPABASE_CB_UNTIL
+    if not keys:
+        return
+    clean_keys = []
+    with _DB_LOCK:
+        for k in keys:
+            ks = str(k or "").strip()
+            if ks and ks not in _MEM_CACHE and ks not in _PREFETCHED_KEYS:
+                clean_keys.append(ks)
+        if not clean_keys:
+            return
+        for ks in clean_keys:
+            _PREFETCHED_KEYS.add(ks)
+
+    sb_url, sb_key = _get_supabase_config()
+    if not sb_url or not sb_key:
+        return
+
+    try:
+        quoted_items = []
+        for k in clean_keys:
+            esc = k.replace("\\", "\\\\").replace('"', '\\"')
+            quoted_items.append(f'"{esc}"')
+        in_clause = urllib.parse.quote(f"({','.join(quoted_items)})", safe="(),\"")
+        q_url = f"{sb_url}/rest/v1/kv_store?key=in.{in_clause}&select=key,val"
+        raw = http_get_bytes(
+            q_url,
+            headers={
+                "apikey": sb_key,
+                "Authorization": f"Bearer {sb_key}",
+                "Accept": "application/json",
+            },
+            timeout=3.2
+        )
+        rows = json.loads(raw.decode("utf-8"))
+        if not isinstance(rows, list):
+            return
+
+        sqlite_batch = []
+        with _DB_LOCK:
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                rk = str(r.get("key") or "")
+                if not rk:
+                    continue
+                raw_val = r.get("val")
+                parsed = json.loads(raw_val) if isinstance(raw_val, str) else raw_val
+                _MEM_CACHE[rk] = parsed
+                serialized_sb = json.dumps(parsed, ensure_ascii=False)
+                _MEM_HASH_CACHE[rk] = hashlib.md5(serialized_sb.encode("utf-8")).hexdigest()
+                sqlite_batch.append((rk, serialized_sb))
+
+        if sqlite_batch:
+            with _DB_LOCK:
+                try:
+                    with get_db_cursor() as cur:
+                        cur.executemany(
+                            "INSERT INTO kv_store (key, val, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) "
+                            "ON CONFLICT(key) DO UPDATE SET val=excluded.val, updated_at=CURRENT_TIMESTAMP;",
+                            sqlite_batch
+                        )
+                except Exception:
+                    pass
+    except Exception:
+        _SUPABASE_CB_UNTIL = time.time() + 60.0
 
 
 @contextmanager
@@ -286,40 +447,53 @@ def clear_system_error_logs():
         pass
 
 
-def db_get(key: str, default_val):
+def _clone_cache_obj(obj):
+    """ミュータブル容器の破壊的変更を防ぎつつ、不要な深い再帰コピー負荷を抑える軽量クローン"""
+    if obj is None or isinstance(obj, (str, int, float, bool)):
+        return obj
+    if isinstance(obj, dict):
+        return copy.deepcopy(obj) if len(obj) <= 64 else json.loads(json.dumps(obj, ensure_ascii=False))
+    if isinstance(obj, list):
+        return copy.deepcopy(obj) if len(obj) <= 64 else json.loads(json.dumps(obj, ensure_ascii=False))
+    return copy.deepcopy(obj)
+
+
+def db_get(key: str, default_val, readonly: bool = False):
     with _DB_LOCK:
         if key in _MEM_CACHE:
-            return copy.deepcopy(_MEM_CACHE[key])
-        sb_ok, sb_val = _supabase_rest_get(key)
-        if sb_ok:
-            _MEM_CACHE[key] = copy.deepcopy(sb_val)
-            try:
-                serialized_sb = json.dumps(sb_val, ensure_ascii=False)
-                _MEM_HASH_CACHE[key] = hashlib.md5(serialized_sb.encode("utf-8")).hexdigest()
-                with get_db_cursor() as cur:
-                    cur.execute(
-                        "INSERT INTO kv_store (key, val, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) "
-                        "ON CONFLICT(key) DO UPDATE SET val=excluded.val, updated_at=CURRENT_TIMESTAMP;",
-                        (key, serialized_sb)
-                    )
-            except Exception:
-                pass
-            return copy.deepcopy(sb_val)
+            cached = _MEM_CACHE[key]
+            return cached if readonly else _clone_cache_obj(cached)
+        if key not in _PREFETCHED_KEYS:
+            sb_ok, sb_val = _supabase_rest_get(key)
+            if sb_ok:
+                _MEM_CACHE[key] = sb_val
+                try:
+                    serialized_sb = json.dumps(sb_val, ensure_ascii=False)
+                    _MEM_HASH_CACHE[key] = hashlib.md5(serialized_sb.encode("utf-8")).hexdigest()
+                    with get_db_cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO kv_store (key, val, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) "
+                            "ON CONFLICT(key) DO UPDATE SET val=excluded.val, updated_at=CURRENT_TIMESTAMP;",
+                            (key, serialized_sb)
+                        )
+                except Exception:
+                    pass
+                return sb_val if readonly else _clone_cache_obj(sb_val)
         try:
             with get_db_cursor() as cur:
                 cur.execute("SELECT val FROM kv_store WHERE key = ?", (key,))
                 row = cur.fetchone()
                 if row:
                     val = json.loads(row[0])
-                    _MEM_CACHE[key] = copy.deepcopy(val)
+                    _MEM_CACHE[key] = val
                     _MEM_HASH_CACHE[key] = hashlib.md5(str(row[0]).encode("utf-8")).hexdigest()
                     if _get_supabase_config()[0]:
-                        threading.Thread(target=_supabase_rest_upsert, args=(key, val), daemon=True).start()
-                    return copy.deepcopy(val)
+                        threading.Thread(target=_supabase_rest_upsert, args=(key, _clone_cache_obj(val)), daemon=True).start()
+                    return val if readonly else _clone_cache_obj(val)
         except Exception as e:
             record_system_error(f"db_get:{key}", e)
-        _MEM_CACHE[key] = copy.deepcopy(default_val)
-        return copy.deepcopy(default_val)
+        _MEM_CACHE[key] = _clone_cache_obj(default_val)
+        return _MEM_CACHE[key] if readonly else _clone_cache_obj(default_val)
 
 
 def db_set(key: str, val):
@@ -331,9 +505,10 @@ def db_set(key: str, val):
             serialized = None
             new_hash = ""
         if new_hash and _MEM_HASH_CACHE.get(key) == new_hash:
-            _MEM_CACHE[key] = copy.deepcopy(val)
+            _MEM_CACHE[key] = _clone_cache_obj(val)
             return
-        _MEM_CACHE[key] = copy.deepcopy(val)
+        cloned_val = _clone_cache_obj(val)
+        _MEM_CACHE[key] = cloned_val
         if new_hash:
             _MEM_HASH_CACHE[key] = new_hash
         try:
@@ -348,7 +523,7 @@ def db_set(key: str, val):
             record_system_error(f"db_set:{key}", e)
         try:
             if _get_supabase_config()[0]:
-                threading.Thread(target=_supabase_rest_upsert, args=(key, copy.deepcopy(val)), daemon=True).start()
+                threading.Thread(target=_supabase_rest_upsert, args=(key, cloned_val), daemon=True).start()
         except Exception:
             pass
 
@@ -357,7 +532,7 @@ init_sqlite_db()
 
 
 # =========================================================================
-# 2. 暗号化・認証・Gemini API（3段階認証フォールバック＋接続テスト）
+# 2. 暗号化・認証・Gemini API（認証方式キャッシュ＋429軽量1回フォールバック）
 # =========================================================================
 GEMINI_MODELS = [
     "gemini-3-flash-preview",
@@ -372,6 +547,12 @@ GEMINI_MODEL_DISPLAY_NAMES = {
     "gemini-3.1-flash-lite-preview": "Gemini 3.1 Flash-Lite Preview (超軽量・高速モデル)",
     "gemini-2.5-flash": "Gemini 2.5 Flash (従来標準モデル)",
     "gemini-2.5-pro": "Gemini 2.5 Pro (従来高推論モデル)",
+}
+
+_LLM_WORKING_ROUTE = {
+    "key_hash": "",
+    "model": "",
+    "auth_mode": "",  # "x-goog-api-key" | "bearer" | "query"
 }
 
 
@@ -446,7 +627,7 @@ def decrypt_secret_str(c: str) -> str:
 
 
 def load_gemini_cfg() -> dict:
-    raw = db_get("crypto_llm", {})
+    raw = db_get("crypto_llm", {}, readonly=True)
     if not isinstance(raw, dict):
         raw = {}
     mod = str(raw.get("gemini_model") or raw.get("models", {}).get("gemini", "gemini-3-flash-preview")).strip() or "gemini-3-flash-preview"
@@ -465,8 +646,10 @@ def save_llm_encrypted(model: str, api_key: str):
         "gemini_model": clean_m,
         "enc_gemini_key": encrypt_secret_str(clean_api_k) if clean_api_k else ""
     })
+    _LLM_WORKING_ROUTE.update({"key_hash": "", "model": "", "auth_mode": ""})
     try:
         st.session_state["last_working_gemini_model"] = ""
+        st.session_state["last_working_gemini_auth"] = ""
     except Exception:
         pass
 
@@ -502,38 +685,56 @@ def _gemini_headers(api_key: str = "", use_bearer: bool = False) -> dict:
     return h
 
 
+def _get_auth_attempts(api_key: str, preferred_mode: str = "") -> list:
+    base_list = (
+        [
+            ("x-goog-api-key", "x-goog-api-key", False, False),
+            ("bearer", "Authorization: Bearer", True, False),
+            ("query", "URL ?key=", False, True),
+        ]
+        if api_key.startswith("AQ.")
+        else [
+            ("x-goog-api-key", "x-goog-api-key", False, False),
+            ("query", "URL ?key=", False, True),
+        ]
+    )
+    if preferred_mode:
+        front = [x for x in base_list if x[0] == preferred_mode]
+        rest = [x for x in base_list if x[0] != preferred_mode]
+        return front + rest
+    return base_list
+
+
 @st.cache_data(ttl=3600)
 def fetch_available_gemini_models(api_key: str) -> list:
     clean_k_val = sanitize_api_key(api_key)
     if not clean_k_val:
         return []
     url = "https://generativelanguage.googleapis.com/v1beta/models"
-    ctx = ssl.create_default_context()
     for use_bearer in ([False, True] if clean_k_val.startswith("AQ.") else [False]):
         try:
-            req = urllib.request.Request(url, headers=_gemini_headers(clean_k_val, use_bearer=use_bearer), method="GET")
-            with urllib.request.urlopen(req, context=ctx, timeout=8.0) as r:
-                data = json.loads(r.read().decode("utf-8"))
-                avail = [
-                    m.get("name", "").replace("models/", "")
-                    for m in data.get("models", [])
-                    if "generateContent" in m.get("supportedGenerationMethods", [])
-                    and not any(old in m.get("name", "") for old in ["gemini-1.", "gemini-2.0"])
-                    and any(k in m.get("name", "") for k in ["flash", "pro"])
-                    and not any(x in m.get("name", "") for x in ["image", "tts", "audio", "embedding", "vision", "deep-research"])
-                ]
-                if avail:
-                    avail.sort(
-                        key=lambda n: (
-                            0 if ("gemini-3" in n and "flash" in n and "lite" not in n)
-                            else (1 if ("gemini-3" in n and "pro" in n)
-                                  else (2 if "gemini-3" in n
-                                        else (3 if n == "gemini-2.5-flash"
-                                              else (4 if n == "gemini-2.5-pro" else 5)))),
-                            n
-                        )
+            raw = http_get_bytes(url, headers=_gemini_headers(clean_k_val, use_bearer=use_bearer), timeout=8.0)
+            data = json.loads(raw.decode("utf-8"))
+            avail = [
+                m.get("name", "").replace("models/", "")
+                for m in data.get("models", [])
+                if "generateContent" in m.get("supportedGenerationMethods", [])
+                and not any(old in m.get("name", "") for old in ["gemini-1.", "gemini-2.0"])
+                and any(k in m.get("name", "") for k in ["flash", "pro"])
+                and not any(x in m.get("name", "") for x in ["image", "tts", "audio", "embedding", "vision", "deep-research"])
+            ]
+            if avail:
+                avail.sort(
+                    key=lambda n: (
+                        0 if ("gemini-3" in n and "flash" in n and "lite" not in n)
+                        else (1 if ("gemini-3" in n and "pro" in n)
+                              else (2 if "gemini-3" in n
+                                    else (3 if n == "gemini-2.5-flash"
+                                          else (4 if n == "gemini-2.5-pro" else 5)))),
+                        n
                     )
-                    return avail
+                )
+                return avail
         except Exception:
             continue
     return []
@@ -545,7 +746,9 @@ def _build_fallback_chain(primary_model: str, api_key: str = "") -> list:
         last_w = str(st.session_state.get("last_working_gemini_model", "") or "").strip()
     except Exception:
         last_w = ""
-    for cand in [last_w] + (fetch_available_gemini_models(api_key) if api_key else []) + [str(primary_model or "").strip()] + GEMINI_MODELS:
+    if not last_w:
+        last_w = _LLM_WORKING_ROUTE.get("model", "")
+    for cand in [str(primary_model or "").strip(), last_w] + (fetch_available_gemini_models(api_key) if api_key else []) + GEMINI_MODELS:
         if cand and cand not in chain:
             chain.append(cand)
     return chain[:6]
@@ -560,55 +763,54 @@ def _extract_gemini_text(resp_data: dict) -> str:
     return "".join(non_thought) if non_thought else "".join([p.get("text", "") for p in parts if "text" in p])
 
 
+def _post_gemini_once(model: str, api_key: str, payload: dict, auth_mode: str, timeout: float = 14.0) -> str:
+    base_url = build_gemini_url(model)
+    if auth_mode == "query":
+        _, raw = http_post_json(f"{base_url}?key={urllib.parse.quote(api_key)}", payload, headers=_gemini_headers(""), timeout=timeout)
+    elif auth_mode == "bearer":
+        _, raw = http_post_json(base_url, payload, headers=_gemini_headers(api_key, use_bearer=True), timeout=timeout)
+    else:
+        _, raw = http_post_json(base_url, payload, headers=_gemini_headers(api_key, use_bearer=False), timeout=timeout)
+    return _extract_gemini_text(json.loads(raw.decode("utf-8")))
+
+
 def test_single_llm_api(mod: str, key: str) -> tuple:
     clean_api_k = sanitize_api_key(key)
     if not clean_api_k:
         return False, "Gemini APIキーが空です。キーを入力してから実行してください。"
     if not _is_valid_gemini_key(clean_api_k):
         return False, f"APIキーの形式が正しくありません（入力値: {clean_api_k[:4]}...({len(clean_api_k)}文字)）。Google AI Studioのキー（AQ.〜 または AIza〜）を入力してください。"
+    _LLM_WORKING_ROUTE.update({"key_hash": "", "model": "", "auth_mode": ""})
     try:
         st.session_state["last_working_gemini_model"] = ""
+        st.session_state["last_working_gemini_auth"] = ""
     except Exception:
         pass
-    ctx = ssl.create_default_context()
     candidates = _build_fallback_chain(mod, clean_api_k)
     model_errors = []
     key_preview = f"{clean_api_k[:6]}...{clean_api_k[-4:]} ({len(clean_api_k)}文字)"
-    auth_attempts = (
-        [("x-goog-api-key", False, False), ("Authorization: Bearer", True, False), ("URL ?key=", False, True)]
-        if clean_api_k.startswith("AQ.")
-        else [("x-goog-api-key", False, False), ("URL ?key=", False, True)]
-    )
+    auth_attempts = _get_auth_attempts(clean_api_k)
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": "Respond with OK"}]}],
+        "generationConfig": {"maxOutputTokens": 256},
+        "safetySettings": _gemini_safety_settings()
+    }
+    kh = hashlib.sha256(clean_api_k.encode()).hexdigest()[:16]
     for idx, m_test in enumerate(candidates):
-        base_url = build_gemini_url(m_test)
-        d = json.dumps({
-            "contents": [{"role": "user", "parts": [{"text": "Respond with OK"}]}],
-            "generationConfig": {"maxOutputTokens": 256},
-            "safetySettings": _gemini_safety_settings()
-        }).encode("utf-8")
-        for auth_label, use_bearer, use_query_key in auth_attempts:
+        for auth_mode, auth_label, _, _ in auth_attempts:
             try:
-                req = (
-                    urllib.request.Request(f"{base_url}?key={urllib.parse.quote(clean_api_k)}", data=d, headers=_gemini_headers(""), method="POST")
-                    if use_query_key
-                    else urllib.request.Request(base_url, data=d, headers=_gemini_headers(clean_api_k, use_bearer=use_bearer), method="POST")
-                )
-                with urllib.request.urlopen(req, context=ctx, timeout=12.0) as r:
-                    txt = _extract_gemini_text(json.loads(r.read().decode("utf-8")))
-                    try:
-                        st.session_state["last_working_gemini_model"] = m_test
-                    except Exception:
-                        pass
-                    fb_note = f" (※{mod}から自動フォールバック)" if m_test != mod else ""
-                    auth_note = f" / 認証方式: {auth_label}" if (use_bearer or use_query_key) else ""
-                    return True, f"接続成功 [認識キー: {key_preview}] (稼働モデル: {m_test}{fb_note}{auth_note})\n応答: {txt.strip()[:40]}"
-            except urllib.error.HTTPError as he:
-                err_body = ""
+                txt = _post_gemini_once(m_test, clean_api_k, payload, auth_mode, timeout=12.0)
+                _LLM_WORKING_ROUTE.update({"key_hash": kh, "model": m_test, "auth_mode": auth_mode})
                 try:
-                    err_body = he.read().decode("utf-8")
+                    st.session_state["last_working_gemini_model"] = m_test
+                    st.session_state["last_working_gemini_auth"] = auth_mode
                 except Exception:
                     pass
-                model_errors.append(f"・{m_test} [{auth_label}]: HTTP {he.code} ({re.sub(r'\\s+', ' ', err_body)[:120] or he.reason})")
+                fb_note = f" (※{mod}から自動フォールバック)" if m_test != mod else ""
+                auth_note = f" / 認証方式: {auth_label}" if auth_mode != "x-goog-api-key" else ""
+                return True, f"接続成功 [認識キー: {key_preview}] (稼働モデル: {m_test}{fb_note}{auth_note})\n応答: {txt.strip()[:40]}"
+            except HttpStatusError as he:
+                model_errors.append(f"・{m_test} [{auth_label}]: HTTP {he.code} ({re.sub(r'\\s+', ' ', he.body)[:120] or he.reason})")
                 if he.code == 404:
                     break
                 if he.code in (400, 401, 403):
@@ -617,7 +819,7 @@ def test_single_llm_api(mod: str, key: str) -> tuple:
                 break
             except Exception as e:
                 model_errors.append(f"・{m_test} [{auth_label}]: 通信例外 ({str(e)})")
-                if not use_query_key:
+                if auth_mode != "query":
                     time.sleep(0.05)
                     continue
                 break
@@ -626,58 +828,100 @@ def test_single_llm_api(mod: str, key: str) -> tuple:
     return False, f"全候補モデルの接続テストに失敗しました [送信キー: {key_preview}]:\n" + ("\n".join(model_errors) if model_errors else "詳細エラー情報なし")
 
 
-def call_real_llm_api(sys_p: str, user_p: str, expect_json: bool = False) -> tuple:
+def call_real_llm_api(sys_p: str, user_p: str, expect_json: bool = False, max_tokens: int = 2048) -> tuple:
     cfg = load_gemini_cfg()
     api_key = sanitize_api_key(cfg.get("api_key", ""))
     sel_mod = cfg.get("model", "gemini-3-flash-preview")
     if not api_key:
         return None, ""
-    ctx = ssl.create_default_context()
-    candidates = _build_fallback_chain(sel_mod, api_key)
-    gen_cfg = {"temperature": 0.85, "maxOutputTokens": 4096}
+
+    kh = hashlib.sha256(api_key.encode()).hexdigest()[:16]
+    cached_auth = ""
+    cached_mod = ""
+    try:
+        cached_auth = str(st.session_state.get("last_working_gemini_auth", "") or "")
+        cached_mod = str(st.session_state.get("last_working_gemini_model", "") or "")
+    except Exception:
+        pass
+    if _LLM_WORKING_ROUTE.get("key_hash") == kh:
+        cached_auth = cached_auth or _LLM_WORKING_ROUTE.get("auth_mode", "")
+        cached_mod = cached_mod or _LLM_WORKING_ROUTE.get("model", "")
+
+    gen_cfg = {"temperature": 0.85, "maxOutputTokens": int(max_tokens or 2048)}
     if expect_json:
         gen_cfg["responseMimeType"] = "application/json"
-    d = json.dumps({
+    payload = {
         "systemInstruction": {"parts": [{"text": sys_p}]},
         "contents": [{"role": "user", "parts": [{"text": user_p}]}],
         "generationConfig": gen_cfg,
         "safetySettings": _gemini_safety_settings()
-    }).encode("utf-8")
-    auth_attempts = (
-        [("x-goog-api-key", False, False), ("Authorization: Bearer", True, False), ("URL ?key=", False, True)]
-        if api_key.startswith("AQ.")
-        else [("x-goog-api-key", False, False), ("URL ?key=", False, True)]
-    )
+    }
+
+    def _record_success(m_ok: str, a_ok: str):
+        _LLM_WORKING_ROUTE.update({"key_hash": kh, "model": m_ok, "auth_mode": a_ok})
+        try:
+            st.session_state["last_working_gemini_model"] = m_ok
+            st.session_state["last_working_gemini_auth"] = a_ok
+        except Exception:
+            pass
+
+    # 1. 既知の成功モデル＆認証方式がキャッシュされていれば1発で実行
+    if cached_auth and cached_mod:
+        try:
+            out_txt = _post_gemini_once(cached_mod, api_key, payload, cached_auth, timeout=14.0)
+            if out_txt:
+                return out_txt, cached_mod
+        except HttpStatusError as he:
+            record_system_error("call_real_llm_api:http", he, f"Model: {cached_mod}, Auth: {cached_auth}, Code: {he.code}")
+            if he.code == 429:
+                # 429クォータ超過時は総当たりせず軽量モデルへ最大1回のみフォールバック
+                lite_fb = next((m for m in ("gemini-3.1-flash-lite-preview", "gemini-2.5-flash") if m != cached_mod), "")
+                if lite_fb:
+                    try:
+                        out_fb = _post_gemini_once(lite_fb, api_key, payload, cached_auth, timeout=14.0)
+                        if out_fb:
+                            return out_fb, lite_fb
+                    except Exception as e_fb:
+                        record_system_error("call_real_llm_api:429_fb", e_fb, f"Fallback: {lite_fb}")
+                return None, ""
+            if he.code not in (400, 401, 403, 404):
+                return None, ""
+        except Exception as e:
+            record_system_error("call_real_llm_api", e, f"Model: {cached_mod}, Auth: {cached_auth}")
+
+    # 2. 初回探索（認証方式確定後は総当たりしない）
+    candidates = _build_fallback_chain(sel_mod, api_key)
+    auth_attempts = _get_auth_attempts(api_key, cached_auth)
     for idx, cand in enumerate(candidates):
-        base_url = build_gemini_url(cand)
-        for auth_label, use_bearer, use_query_key in auth_attempts:
-            req = (
-                urllib.request.Request(f"{base_url}?key={urllib.parse.quote(api_key)}", data=d, headers=_gemini_headers(""), method="POST")
-                if use_query_key
-                else urllib.request.Request(base_url, data=d, headers=_gemini_headers(api_key, use_bearer=use_bearer), method="POST")
-            )
+        for auth_mode, auth_label, _, _ in auth_attempts:
             try:
-                with urllib.request.urlopen(req, context=ctx, timeout=14.0) as r:
-                    out_txt = _extract_gemini_text(json.loads(r.read().decode("utf-8")))
-                    if out_txt:
-                        try:
-                            st.session_state["last_working_gemini_model"] = cand
-                        except Exception:
-                            pass
-                        return out_txt, cand
-            except urllib.error.HTTPError as he:
+                out_txt = _post_gemini_once(cand, api_key, payload, auth_mode, timeout=14.0)
+                if out_txt:
+                    _record_success(cand, auth_mode)
+                    return out_txt, cand
+            except HttpStatusError as he:
                 record_system_error("call_real_llm_api:http", he, f"Model: {cand}, Auth: {auth_label}, Code: {he.code}")
+                if he.code == 429:
+                    # 429検知時は軽量モデルへ最大1回だけフォールバックして即終了
+                    lite_fb = next((m for m in ("gemini-3.1-flash-lite-preview", "gemini-2.5-flash") if m != cand), "")
+                    if lite_fb:
+                        try:
+                            out_fb = _post_gemini_once(lite_fb, api_key, payload, auth_mode, timeout=14.0)
+                            if out_fb:
+                                _record_success(lite_fb, auth_mode)
+                                return out_fb, lite_fb
+                        except Exception as e_fb:
+                            record_system_error("call_real_llm_api:429_fb", e_fb, f"Fallback: {lite_fb}")
+                    return None, ""
                 if he.code == 404:
                     break
                 if he.code in (400, 401, 403):
                     time.sleep(0.05)
                     continue
-                if he.code in (429, 500, 503):
-                    break
                 return None, ""
             except Exception as e:
                 record_system_error("call_real_llm_api", e, f"Model: {cand}, Auth: {auth_label}")
-                if not use_query_key:
+                if auth_mode != "query":
                     time.sleep(0.05)
                     continue
                 break
@@ -934,7 +1178,7 @@ def get_crypto_session_regime() -> dict:
 
 
 # =========================================================================
-# 5. リアルデータ取得パイプライン（OKX → Bybit → yfinance + 一括FR/OI + 実板深度）
+# 5. リアルデータ取得パイプライン（Keep-Alive Pool + OKX/Bybit/yfinance + 実板深度）
 # =========================================================================
 @st.cache_data(ttl=120)
 def fetch_usdjpy_rate() -> tuple:
@@ -954,33 +1198,29 @@ def fetch_usdjpy_rate() -> tuple:
 @st.cache_data(ttl=300)
 def fetch_fear_and_greed() -> dict:
     try:
-        req = urllib.request.Request(
-            "https://api.alternative.me/fng/?limit=2",
-            headers={"User-Agent": "YamashishiCryptoLab/4.5"}
-        )
-        with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=4.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            rows = data.get("data") or []
-            if rows:
-                val = int(rows[0].get("value", 50))
-                cls = str(rows[0].get("value_classification", "Neutral"))
-                prev_v = int(rows[1].get("value", val)) if len(rows) >= 2 else val
-                return {"value": val, "label": cls, "diff": val - prev_v}
+        raw = http_get_bytes("https://api.alternative.me/fng/?limit=2", timeout=4.0)
+        data = json.loads(raw.decode("utf-8"))
+        rows = data.get("data") or []
+        if rows:
+            val = int(rows[0].get("value", 50))
+            cls = str(rows[0].get("value_classification", "Neutral"))
+            prev_v = int(rows[1].get("value", val)) if len(rows) >= 2 else val
+            return {"value": val, "label": cls, "diff": val - prev_v}
     except Exception:
         pass
     return {"value": 50, "label": "Neutral", "diff": 0}
 
 
 def _http_get_json(url: str, timeout: float = 4.5):
-    req = urllib.request.Request(
+    raw = http_get_bytes(
         url,
         headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
             "Accept": "application/json"
-        }
+        },
+        timeout=timeout
     )
-    with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return json.loads(raw.decode("utf-8"))
 
 
 def _format_deriv_edge(fr_val: float, next_fr: float, oi_usd: float, oi_coins: float, source: str, basis_pct: float = 0.0, oi_chg_4h: float = 0.0) -> dict:
@@ -1016,65 +1256,65 @@ def _format_deriv_edge(fr_val: float, next_fr: float, oi_usd: float, oi_coins: f
 def fetch_all_derivatives_bulk() -> dict:
     """1リクエストで全銘柄のFR・OI・ベーシスを一括取得し、OIスナップショット差分から4h変化率も自動算出"""
     raw_items = {}
-    # 1. Bybit Linear Tickers（1回の通信で全銘柄のFR・OI・Mark/Index価格を一括取得可能）
-    try:
-        b_data = _http_get_json("https://api.bybit.com/v5/market/tickers?category=linear", timeout=4.5)
-        for r in ((b_data.get("result") or {}).get("list") or []):
-            inst = str(r.get("symbol", ""))
-            if not inst.endswith("USDT"):
-                continue
-            sym = inst[:-4]
-            fr_v = float(r.get("fundingRate") or 0.0) * 100.0
-            oi_u = float(r.get("openInterestValue") or 0.0)
-            oi_c = float(r.get("openInterest") or 0.0)
-            mark_p = float(r.get("markPrice") or 0.0)
-            idx_p = float(r.get("indexPrice") or 0.0)
-            basis = ((mark_p - idx_p) / idx_p * 100.0) if idx_p > 0 and mark_p > 0 else 0.0
-            raw_items[sym] = {
-                "fr": fr_v,
-                "next_fr": fr_v,
-                "oi_usd": oi_u,
-                "oi_coins": oi_c,
-                "source": "Bybit Linear Bulk",
-                "basis": basis,
-            }
-    except Exception:
-        pass
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_bybit = ex.submit(_http_get_json, "https://api.bybit.com/v5/market/tickers?category=linear", 4.5)
+        f_okx = ex.submit(_http_get_json, "https://www.okx.com/api/v5/public/open-interest?instType=SWAP", 4.0)
 
-    # 2. OKX Open Interest 一括補完（Bybit未上場・補完用）
-    try:
-        o_data = _http_get_json("https://www.okx.com/api/v5/public/open-interest?instType=SWAP", timeout=4.0)
-        for r in (o_data.get("data") or []):
-            inst = str(r.get("instId", ""))
-            if not inst.endswith("-USDT-SWAP"):
-                continue
-            sym = inst.replace("-USDT-SWAP", "")
-            oi_u = float(r.get("oiUsd") or 0.0)
-            oi_c = float(r.get("oiCcy") or 0.0)
-            if sym not in raw_items:
+        try:
+            b_data = f_bybit.result()
+            for r in ((b_data.get("result") or {}).get("list") or []):
+                inst = str(r.get("symbol", ""))
+                if not inst.endswith("USDT"):
+                    continue
+                sym = inst[:-4]
+                fr_v = float(r.get("fundingRate") or 0.0) * 100.0
+                oi_u = float(r.get("openInterestValue") or 0.0)
+                oi_c = float(r.get("openInterest") or 0.0)
+                mark_p = float(r.get("markPrice") or 0.0)
+                idx_p = float(r.get("indexPrice") or 0.0)
+                basis = ((mark_p - idx_p) / idx_p * 100.0) if idx_p > 0 and mark_p > 0 else 0.0
                 raw_items[sym] = {
-                    "fr": 0.0,
-                    "next_fr": 0.0,
+                    "fr": fr_v,
+                    "next_fr": fr_v,
                     "oi_usd": oi_u,
                     "oi_coins": oi_c,
-                    "source": "OKX SWAP Bulk",
-                    "basis": 0.0,
+                    "source": "Bybit Linear Bulk",
+                    "basis": basis,
                 }
-            elif raw_items[sym]["oi_usd"] <= 0 and oi_u > 0:
-                raw_items[sym]["oi_usd"] = oi_u
-                raw_items[sym]["oi_coins"] = oi_c
-    except Exception:
-        pass
+        except Exception:
+            pass
 
-    # 3. OIスナップショット保存＆1〜4時間前比較によるリアルOI変化率算出
+        try:
+            o_data = f_okx.result()
+            for r in (o_data.get("data") or []):
+                inst = str(r.get("instId", ""))
+                if not inst.endswith("-USDT-SWAP"):
+                    continue
+                sym = inst.replace("-USDT-SWAP", "")
+                oi_u = float(r.get("oiUsd") or 0.0)
+                oi_c = float(r.get("oiCcy") or 0.0)
+                if sym not in raw_items:
+                    raw_items[sym] = {
+                        "fr": 0.0,
+                        "next_fr": 0.0,
+                        "oi_usd": oi_u,
+                        "oi_coins": oi_c,
+                        "source": "OKX SWAP Bulk",
+                        "basis": 0.0,
+                    }
+                elif raw_items[sym]["oi_usd"] <= 0 and oi_u > 0:
+                    raw_items[sym]["oi_usd"] = oi_u
+                    raw_items[sym]["oi_coins"] = oi_c
+        except Exception:
+            pass
+
     now_ts = int(time.time())
     oi_chg_map = {}
     try:
-        snaps = db_get("crypto_oi_snapshots_v1", [])
+        snaps = db_get("crypto_oi_snapshots_v1", [], readonly=True)
         if not isinstance(snaps, list):
             snaps = []
-        # 直近48時間以内のスナップショットのみ保持
-        snaps = [
+        valid_snaps = [
             sp for sp in snaps
             if isinstance(sp, dict) and (now_ts - int(sp.get("ts", 0))) <= 172800 and isinstance(sp.get("oi"), dict)
         ]
@@ -1085,17 +1325,17 @@ def fetch_all_derivatives_bulk() -> dict:
             if float(v.get("oi_usd", 0.0)) > 0
         }
 
-        # 30分（1800秒）以上間隔が空いた場合のみ新規スナップショットを追記（最大96件）
-        if cur_oi_map and (not snaps or (now_ts - int(snaps[-1].get("ts", 0))) >= 1800):
-            snaps.append({"ts": now_ts, "oi": cur_oi_map})
-            if len(snaps) > 96:
-                snaps = snaps[-96:]
-            db_set("crypto_oi_snapshots_v1", snaps)
+        if cur_oi_map and (not valid_snaps or (now_ts - int(valid_snaps[-1].get("ts", 0))) >= 1800):
+            updated_snaps = list(valid_snaps)
+            updated_snaps.append({"ts": now_ts, "oi": cur_oi_map})
+            if len(updated_snaps) > 96:
+                updated_snaps = updated_snaps[-96:]
+            db_set("crypto_oi_snapshots_v1", updated_snaps)
+            valid_snaps = updated_snaps
 
-        # 1時間(3600秒)〜4時間(14400秒)前に最も近いスナップショットを選択（理想は4時間前=14400秒）
         ref_snap = None
         cands_1_4h = [
-            sp for sp in snaps
+            sp for sp in valid_snaps
             if 3600 <= (now_ts - int(sp.get("ts", 0))) <= 16200
         ]
         if cands_1_4h:
@@ -1142,28 +1382,31 @@ def fetch_crypto_derivatives_metrics(sym: str) -> dict:
     }
     inst_okx = f"{s}-USDT-SWAP"
     try:
-        fr_data = _http_get_json(f"https://www.okx.com/api/v5/public/funding-rate?instId={urllib.parse.quote(inst_okx)}", timeout=3.0)
-        fr_rows = fr_data.get("data") or []
-        if fr_rows:
-            fr_val = float(fr_rows[0].get("fundingRate") or 0.0) * 100.0
-            nfr_val = float(fr_rows[0].get("nextFundingRate") or fr_rows[0].get("fundingRate") or 0.0) * 100.0
-            oi_u, oi_c = 0.0, 0.0
-            try:
-                oi_data = _http_get_json(f"https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId={urllib.parse.quote(inst_okx)}", timeout=2.5)
-                oi_rows = oi_data.get("data") or []
-                if oi_rows:
-                    oi_u = float(oi_rows[0].get("oiUsd") or 0.0)
-                    oi_c = float(oi_rows[0].get("oiCcy") or 0.0)
-            except Exception:
-                pass
-            res = _format_deriv_edge(fr_val, nfr_val, oi_u, oi_c, "OKX SWAP")
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_fr = ex.submit(_http_get_json, f"https://www.okx.com/api/v5/public/funding-rate?instId={urllib.parse.quote(inst_okx)}", 3.0)
+            f_oi = ex.submit(_http_get_json, f"https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId={urllib.parse.quote(inst_okx)}", 2.5)
+            fr_data = f_fr.result()
+            fr_rows = fr_data.get("data") or []
+            if fr_rows:
+                fr_val = float(fr_rows[0].get("fundingRate") or 0.0) * 100.0
+                nfr_val = float(fr_rows[0].get("nextFundingRate") or fr_rows[0].get("fundingRate") or 0.0) * 100.0
+                oi_u, oi_c = 0.0, 0.0
+                try:
+                    oi_data = f_oi.result()
+                    oi_rows = oi_data.get("data") or []
+                    if oi_rows:
+                        oi_u = float(oi_rows[0].get("oiUsd") or 0.0)
+                        oi_c = float(oi_rows[0].get("oiCcy") or 0.0)
+                except Exception:
+                    pass
+                res = _format_deriv_edge(fr_val, nfr_val, oi_u, oi_c, "OKX SWAP")
     except Exception:
         pass
 
     if not res["valid"]:
         try:
             by_sym = f"{s}USDT"
-            b_data = _http_get_json(f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={urllib.parse.quote(by_sym)}", timeout=3.0)
+            b_data = _http_get_json(f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={urllib.parse.quote(by_sym)}", 3.0)
             b_rows = ((b_data.get("result") or {}).get("list") or [])
             if b_rows:
                 fr_val = float(b_rows[0].get("fundingRate") or 0.0) * 100.0
@@ -1176,10 +1419,9 @@ def fetch_crypto_derivatives_metrics(sym: str) -> dict:
         except Exception:
             pass
 
-    # 4時間OI変化率の取得（Deep Dive / フォーカス時の4象限判定用）
     if res["valid"]:
         try:
-            oi_h = _http_get_json(f"https://api.bybit.com/v5/market/open-interest?category=linear&symbol={urllib.parse.quote(s + 'USDT')}&intervalTime=1h&limit=6", timeout=2.5)
+            oi_h = _http_get_json(f"https://api.bybit.com/v5/market/open-interest?category=linear&symbol={urllib.parse.quote(s + 'USDT')}&intervalTime=1h&limit=6", 2.5)
             o_list = ((oi_h.get("result") or {}).get("list") or [])
             if len(o_list) >= 5:
                 oi_now = float(o_list[0].get("openInterest") or 0.0)
@@ -1391,9 +1633,11 @@ def fetch_crypto_ohlcv(sym: str, interval: str = "5m", limit: int = 300) -> pd.D
             df = fn()
             if df is not None and not df.empty and len(df) >= 5:
                 return df
+        except HttpStatusError as he:
+            if he.code == 429:
+                continue
         except urllib.error.HTTPError as he:
             if he.code == 429:
-                # HTTP 429 レート制限時は即座にセカンダリ取引所へフェイルオーバー
                 continue
         except Exception:
             continue
@@ -1487,11 +1731,16 @@ def fetch_crypto_news_feed(query_sym: str = "") -> list:
     items, seen = [], set()
     now_u = now_utc()
 
-    for url, lang in urls:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=3.5) as resp:
-                for it in ET.fromstring(resp.read()).findall("./channel/item")[:14]:
+    def _fetch_rss_bytes(u_item):
+        u_str, lang_str = u_item
+        return lang_str, http_get_bytes(u_str, headers={"User-Agent": "Mozilla/5.0"}, timeout=3.5)
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        futs = [ex.submit(_fetch_rss_bytes, u) for u in urls]
+        for f in futs:
+            try:
+                lang, raw_xml = f.result()
+                for it in ET.fromstring(raw_xml).findall("./channel/item")[:14]:
                     title = re.sub(r"\s*-\s*[^-]+$", "", (it.findtext("title") or "").strip())
                     if not title:
                         continue
@@ -1528,17 +1777,27 @@ def fetch_crypto_news_feed(query_sym: str = "") -> list:
                         "is_breaking": bool(age_h <= 0.5),
                         "impact_score": int(np.clip(64 + (ph + nh) * 5 + (22 if age_h <= 0.5 else (12 if age_h <= 2.0 else 0)), 45, 99)),
                     })
-        except Exception:
-            continue
+            except Exception:
+                continue
     items.sort(key=lambda x: (1 if x["is_breaking"] else 0, x["impact_score"], -x["age_h"]), reverse=True)
     return items[:12]
 
 
 # =========================================================================
-# 6. LAB × DEEP DIVE 銘柄単位の共有データ契約（上書き競合ゼロ設計）
+# 6. LAB × DEEP DIVE 銘柄単位の共有データ契約（軽量化＆上書き競合ゼロ設計）
 # =========================================================================
 def _intel_key(sym: str) -> str:
     return f"crypto_intel:{normalize_symbol(sym)}"
+
+
+def _slim_lab_item_for_shared(lab_item: dict) -> dict:
+    """共有ストレージ保存用に巨大な history_rows / recent_close_60 を除外した軽量コピーを返す"""
+    if not isinstance(lab_item, dict):
+        return {}
+    slim = {k: v for k, v in lab_item.items() if k != "recent_close_60"}
+    if isinstance(slim.get("forward_test"), dict):
+        slim["forward_test"] = {k: v for k, v in slim["forward_test"].items() if k != "history_rows"}
+    return slim
 
 
 def load_symbol_intel(sym: str) -> dict:
@@ -1546,7 +1805,7 @@ def load_symbol_intel(sym: str) -> dict:
     ss_map = st.session_state.setdefault("crypto_shared_intel", {})
     if s in ss_map and isinstance(ss_map[s], dict):
         return ss_map[s]
-    saved = db_get(_intel_key(s), {})
+    saved = db_get(_intel_key(s), {}, readonly=True)
     if not isinstance(saved, dict):
         saved = {}
     ss_map[s] = saved
@@ -1558,7 +1817,7 @@ def sync_lab_to_shared(sym: str, lab_item: dict, council_turns: list = None, per
     cur = dict(load_symbol_intel(s))
     cur["schema_version"] = 4
     cur["symbol"] = s
-    cur["lab_full"] = lab_item
+    cur["lab_full"] = _slim_lab_item_for_shared(lab_item)
     if isinstance(council_turns, list):
         cur["lab_council"] = council_turns
     cur["lab_updated_at"] = now_jst().strftime("%Y-%m-%d %H:%M:%S")
@@ -1675,69 +1934,71 @@ def fetch_recent_crypto_listings(max_days: int = 90) -> list:
 
     merged_candidates = {}
 
-    # 1. OKX Spot銘柄マスタ（preopen: 上場前カウントダウン / live: 直近新規上場）
-    try:
-        inst_data = _http_get_json("https://www.okx.com/api/v5/public/instruments?instType=SPOT", timeout=5.0)
-        for r in (inst_data.get("data") or []):
-            if str(r.get("quoteCcy", "")).upper() != "USDT":
-                continue
-            st_str = str(r.get("state", "")).lower().strip()
-            if st_str not in ("live", "preopen"):
-                continue
-            sym = str(r.get("baseCcy", "")).upper().strip()
-            if not sym or sym in stable_exclude or len(sym) > 12:
-                continue
-            lt_raw = str(r.get("listTime") or "").strip()
-            lt_ms = int(lt_raw) if lt_raw.isdigit() else 0
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_okx_inst = ex.submit(_http_get_json, "https://www.okx.com/api/v5/public/instruments?instType=SPOT", 5.0)
+        f_by_inst = ex.submit(_http_get_json, "https://api.bybit.com/v5/market/instruments-info?category=linear&status=PreLaunch", 4.5)
 
-            if st_str == "preopen":
-                if lt_ms > 0 and lt_ms < now_ms - 86_400_000:
+        try:
+            inst_data = f_okx_inst.result()
+            for r in (inst_data.get("data") or []):
+                if str(r.get("quoteCcy", "")).upper() != "USDT":
                     continue
-                merged_candidates[sym] = {
-                    "symbol": sym,
-                    "list_ms": lt_ms,
-                    "is_pre_listing": True,
-                    "exchanges": ["OKX Pre-Open"],
-                }
-            else:
-                if lt_ms <= 0 or lt_ms < cutoff_ms:
+                st_str = str(r.get("state", "")).lower().strip()
+                if st_str not in ("live", "preopen"):
                     continue
-                merged_candidates[sym] = {
-                    "symbol": sym,
-                    "list_ms": lt_ms,
-                    "is_pre_listing": bool(lt_ms > now_ms),
-                    "exchanges": ["OKX Spot"],
-                }
-    except Exception:
-        pass
+                sym = str(r.get("baseCcy", "")).upper().strip()
+                if not sym or sym in stable_exclude or len(sym) > 12:
+                    continue
+                lt_raw = str(r.get("listTime") or "").strip()
+                lt_ms = int(lt_raw) if lt_raw.isdigit() else 0
 
-    # 2. Bybit Linear PreLaunch（上場前 Pre-Market 先行取引銘柄）
-    bybit_pre_symbols = set()
-    try:
-        by_inst = _http_get_json("https://api.bybit.com/v5/market/instruments-info?category=linear&status=PreLaunch", timeout=4.5)
-        for r in ((by_inst.get("result") or {}).get("list") or []):
-            if str(r.get("quoteCoin", "")).upper() != "USDT":
-                continue
-            sym = str(r.get("baseCoin", "")).upper().strip()
-            if not sym or sym in stable_exclude or len(sym) > 12:
-                continue
-            bybit_pre_symbols.add(sym)
-            lt_raw = str(r.get("launchTime") or "").strip()
-            lt_ms = int(lt_raw) if lt_raw.isdigit() else 0
-            if sym in merged_candidates:
-                if "Bybit Pre-Market" not in merged_candidates[sym]["exchanges"]:
-                    merged_candidates[sym]["exchanges"].append("Bybit Pre-Market")
-                if merged_candidates[sym]["list_ms"] <= 0 and lt_ms > 0:
-                    merged_candidates[sym]["list_ms"] = lt_ms
-            else:
-                merged_candidates[sym] = {
-                    "symbol": sym,
-                    "list_ms": lt_ms,
-                    "is_pre_listing": True,
-                    "exchanges": ["Bybit Pre-Market"],
-                }
-    except Exception:
-        pass
+                if st_str == "preopen":
+                    if lt_ms > 0 and lt_ms < now_ms - 86_400_000:
+                        continue
+                    merged_candidates[sym] = {
+                        "symbol": sym,
+                        "list_ms": lt_ms,
+                        "is_pre_listing": True,
+                        "exchanges": ["OKX Pre-Open"],
+                    }
+                else:
+                    if lt_ms <= 0 or lt_ms < cutoff_ms:
+                        continue
+                    merged_candidates[sym] = {
+                        "symbol": sym,
+                        "list_ms": lt_ms,
+                        "is_pre_listing": bool(lt_ms > now_ms),
+                        "exchanges": ["OKX Spot"],
+                    }
+        except Exception:
+            pass
+
+        bybit_pre_symbols = set()
+        try:
+            by_inst = f_by_inst.result()
+            for r in ((by_inst.get("result") or {}).get("list") or []):
+                if str(r.get("quoteCoin", "")).upper() != "USDT":
+                    continue
+                sym = str(r.get("baseCoin", "")).upper().strip()
+                if not sym or sym in stable_exclude or len(sym) > 12:
+                    continue
+                bybit_pre_symbols.add(sym)
+                lt_raw = str(r.get("launchTime") or "").strip()
+                lt_ms = int(lt_raw) if lt_raw.isdigit() else 0
+                if sym in merged_candidates:
+                    if "Bybit Pre-Market" not in merged_candidates[sym]["exchanges"]:
+                        merged_candidates[sym]["exchanges"].append("Bybit Pre-Market")
+                    if merged_candidates[sym]["list_ms"] <= 0 and lt_ms > 0:
+                        merged_candidates[sym]["list_ms"] = lt_ms
+                else:
+                    merged_candidates[sym] = {
+                        "symbol": sym,
+                        "list_ms": lt_ms,
+                        "is_pre_listing": True,
+                        "exchanges": ["Bybit Pre-Market"],
+                    }
+        except Exception:
+            pass
 
     if not merged_candidates:
         return []
@@ -1749,42 +2010,45 @@ def fetch_recent_crypto_listings(max_days: int = 90) -> list:
     live_list.sort(key=lambda x: x["list_ms"], reverse=True)
     target_list = (pre_list + live_list)[:22]
 
-    # OKX Spot Ticker一括取得
     spot_map = {}
-    try:
-        tk_data = _http_get_json("https://www.okx.com/api/v5/market/tickers?instType=SPOT", timeout=4.5)
-        for r in (tk_data.get("data") or []):
-            inst = str(r.get("instId", ""))
-            if not inst.endswith("-USDT"):
-                continue
-            s = inst.replace("-USDT", "")
-            last_p = float(r.get("last") or 0.0)
-            open24 = float(r.get("open24h") or 0.0)
-            vol_u = float(r.get("volCcy24h") or 0.0)
-            chg_24 = ((last_p - open24) / open24 * 100.0) if open24 > 0 else 0.0
-            spot_map[s] = {"last": last_p, "chg_24h": round(chg_24, 2), "vol_usdt": vol_u}
-    except Exception:
-        pass
-
-    # Bybit Linear Ticker一括取得（Pre-Market先行価格・出来高用）
     bybit_linear_map = {}
-    if bybit_pre_symbols:
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f_tk = ex.submit(_http_get_json, "https://www.okx.com/api/v5/market/tickers?instType=SPOT", 4.5)
+        f_bt = ex.submit(_http_get_json, "https://api.bybit.com/v5/market/tickers?category=linear", 4.5) if bybit_pre_symbols else None
+        f_drv = ex.submit(fetch_all_derivatives_bulk)
+
         try:
-            bt_data = _http_get_json("https://api.bybit.com/v5/market/tickers?category=linear", timeout=4.5)
-            for r in ((bt_data.get("result") or {}).get("list") or []):
-                inst = str(r.get("symbol", ""))
-                if not inst.endswith("USDT"):
+            tk_data = f_tk.result()
+            for r in (tk_data.get("data") or []):
+                inst = str(r.get("instId", ""))
+                if not inst.endswith("-USDT"):
                     continue
-                s = inst[:-4]
-                if s in bybit_pre_symbols:
-                    last_p = float(r.get("lastPrice") or 0.0)
-                    chg_24 = float(r.get("price24hPcnt") or 0.0) * 100.0
-                    vol_u = float(r.get("turnover24h") or 0.0)
-                    bybit_linear_map[s] = {"last": last_p, "chg_24h": round(chg_24, 2), "vol_usdt": vol_u}
+                s = inst.replace("-USDT", "")
+                last_p = float(r.get("last") or 0.0)
+                open24 = float(r.get("open24h") or 0.0)
+                vol_u = float(r.get("volCcy24h") or 0.0)
+                chg_24 = ((last_p - open24) / open24 * 100.0) if open24 > 0 else 0.0
+                spot_map[s] = {"last": last_p, "chg_24h": round(chg_24, 2), "vol_usdt": vol_u}
         except Exception:
             pass
 
-    bulk_deriv = fetch_all_derivatives_bulk()
+        if f_bt is not None:
+            try:
+                bt_data = f_bt.result()
+                for r in ((bt_data.get("result") or {}).get("list") or []):
+                    inst = str(r.get("symbol", ""))
+                    if not inst.endswith("USDT"):
+                        continue
+                    s = inst[:-4]
+                    if s in bybit_pre_symbols:
+                        last_p = float(r.get("lastPrice") or 0.0)
+                        chg_24 = float(r.get("price24hPcnt") or 0.0) * 100.0
+                        vol_u = float(r.get("turnover24h") or 0.0)
+                        bybit_linear_map[s] = {"last": last_p, "chg_24h": round(chg_24, 2), "vol_usdt": vol_u}
+            except Exception:
+                pass
+
+        bulk_deriv = f_drv.result()
 
     def _format_countdown(lt_ms: int) -> tuple:
         if lt_ms <= 0:
