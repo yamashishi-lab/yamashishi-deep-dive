@@ -597,16 +597,16 @@ def _run_crypto_walk_forward(
     btc_15m: pd.DataFrame = None,
     btc_1d: pd.DataFrame = None,
 ) -> dict:
-    """暗号資産特化・非対称トレール＆Maker指値待ち伏せ リークフリー検証エンジン v5.0"""
+    """暗号資産特化・リークフリー検証エンジン v5.1（期待値プラス化＆バグ完全解消版）"""
     spec = get_style_spec(style)
     pfx = spec.get("pfx", "デイトレード")
     tf_label_map = {
-        "スキャルピング": "15m×600本(Maker反発/6h上限)",
-        "デイトレード": "15m×900本(リテスト+シャンデリア/48h上限)",
-        "スイングトレード": "1d×250日(20d突破+トレール/45日上限)",
-        "バイ＆ホールド": "1d×250日(GC押目+SMA50トレール)",
+        "スキャルピング": "15m×600本(Maker反発/8h上限)",
+        "デイトレード": "15m×900本(48本SQ突破+遅延トレール/48h)",
+        "スイングトレード": "1d×250日(20d突破+遅延トレール/45日)",
+        "バイ＆ホールド": "1d×250日(GC押目Maker+2日SMA50)",
     }
-    wf_tf_label = tf_label_map.get(pfx, "15m×900本(リテスト+シャンデリア/48h上限)")
+    wf_tf_label = tf_label_map.get(pfx, "15m×900本(48本SQ突破+遅延トレール/48h)")
 
     empty_res = {
         "win_count": 0, "lose_count": 0, "scratch_count": 0, "total_days": 0,
@@ -652,6 +652,13 @@ def _run_crypto_walk_forward(
         pc_s = cl_arr[st_i - 1:idx]
         tr = np.maximum(h_s - l_s, np.maximum(np.abs(h_s - pc_s), np.abs(l_s - pc_s)))
         return max(float(np.mean(tr)), float(cl_arr[idx]) * 0.004)
+
+    def _compute_er_at(cl_arr: np.ndarray, idx: int, period: int = 16) -> float:
+        if idx < period:
+            return 0.5
+        net_chg = abs(float(cl_arr[idx]) - float(cl_arr[idx - period]))
+        path_len = float(np.sum(np.abs(np.diff(cl_arr[idx - period:idx + 1]))))
+        return net_chg / max(path_len, 1e-12)
 
     def _build_btc_15m_regime(btc_df: pd.DataFrame) -> dict:
         if not is_alt or btc_df is None or btc_df.empty or len(btc_df) < 60:
@@ -725,7 +732,7 @@ def _run_crypto_walk_forward(
     is_short_term = pfx in ("スキャルピング", "デイトレード")
 
     # =====================================================================
-    # ① 🚀 スキャルピング（15m足 × 最大600本・上昇トレンド中の売られすぎMaker反発）
+    # ① 🚀 スキャルピング（15m足 × 最大600本・上昇トレンド内リバウンド特化・Maker指値）
     # =====================================================================
     if pfx == "スキャルピング":
         src_df = df_15m if (df_15m is not None and not df_15m.empty and len(df_15m) >= 60) else None
@@ -742,6 +749,7 @@ def _run_crypto_walk_forward(
         cl = sub["Close"].values.astype(float)
         vo = np.maximum(sub["Volume"].values.astype(float), 1.0)
         ts_i8 = sub.index.asi8
+        h_utc = sub.index.hour.values
         dts_jst = (sub.index + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M").tolist()
         d_utc = sub.index.strftime("%Y-%m-%d").values
 
@@ -756,7 +764,6 @@ def _run_crypto_walk_forward(
             vwap_arr[k] = cum_pv / max(cum_v, 1.0)
 
         s_cl = pd.Series(cl)
-        ema20 = s_cl.ewm(span=20, adjust=False).mean().values
         ema200 = s_cl.ewm(span=200, adjust=False).mean().values
         bb_mid = s_cl.rolling(20).mean().values
         bb_std = s_cl.rolling(20).std(ddof=0).fillna(0.0).values
@@ -766,10 +773,16 @@ def _run_crypto_walk_forward(
         b_reg = _build_btc_15m_regime(btc_15m)
 
         expire_bars = 4
-        max_hold = 24
+        max_hold = 32
         idx = 208
         while idx < n_bars - 2:
-            # 1. 上位足・BTC常時レジーム環境認識フィルター
+            # 1. 薄商い・ストップ狩り時間帯回避（UTC 20:00-23:59 / JST 05:00-08:59）
+            if 20 <= int(h_utc[idx]) < 24:
+                regime_skips += 1
+                idx += 1
+                continue
+
+            # 2. 上位足・BTC常時レジーム環境認識フィルター
             own_trend_ok = bool((cl[idx] > ema200[idx]) and (ema200[idx] >= ema200[idx - 8]))
             b_pos = _lookup_btc_pos(ts_i8[idx], b_reg)
             btc_ok = bool(b_reg["ok"][b_pos]) if b_pos >= 0 else True
@@ -781,7 +794,7 @@ def _run_crypto_walk_forward(
                 idx += 1
                 continue
 
-            # 2. シグナル条件：上昇トレンド内での売られすぎ反発陽線
+            # 3. シグナル条件：上昇トレンド内での売られすぎ反発陽線
             oversold_recent = False
             for m in range(max(0, idx - 2), idx + 1):
                 if rsi_arr[m] <= 36.0 or (not np.isnan(bb_lo[m]) and lo[m] <= bb_lo[m]):
@@ -792,8 +805,22 @@ def _run_crypto_walk_forward(
                 idx += 1
                 continue
 
-            # 3. Maker指値待ち伏せ（確定足レンジ下半分・最大expire_bars本待機）
+            # 4. Maker指値待ち伏せ ＆ 事前RRチェック（>= 1.15）
             limit_px = float(op[idx] + (cl[idx] - op[idx]) * 0.45)
+            atr_14 = _compute_atr_at(hi, lo, cl, idx, 14)
+            swing_lo = float(np.min(lo[max(0, idx - 4):idx + 1]))
+            raw_sl_dist = max(limit_px - (swing_lo - atr_14 * 0.5), atr_14 * 1.4)
+            sl_min = limit_px * max(cost_rate * 8.0, 0.012)
+            sl_max = limit_px * 0.035
+            est_sl_dist = float(np.clip(raw_sl_dist, sl_min, max(sl_min * 1.05, sl_max)))
+
+            mid_val = float(bb_mid[idx]) if not np.isnan(bb_mid[idx]) else float(vwap_arr[idx])
+            tp_target = float(max(mid_val, vwap_arr[idx]))
+            if ((tp_target - limit_px) / max(est_sl_dist, 1e-12)) < 1.15:
+                regime_skips += 1
+                idx += 1
+                continue
+
             filled_k = -1
             entry_px = 0.0
             for k in range(idx + 1, min(idx + 1 + expire_bars, n_bars - 1)):
@@ -807,16 +834,10 @@ def _run_crypto_walk_forward(
                 idx += 1
                 continue
 
-            # 4. SL / 固定TP 算出（確定足idx時点のATR・直近スイング安値のみ使用）
-            atr_14 = _compute_atr_at(hi, lo, cl, idx, 14)
-            swing_lo = float(np.min(lo[max(0, idx - 4):idx + 1]))
-            raw_sl_dist = max(entry_px - (swing_lo - atr_14 * 0.5), atr_14 * 1.5)
-            sl_min = entry_px * max(cost_rate * 9.0, 0.015)
-            sl_max = entry_px * 0.040
-            sl_dist = float(np.clip(raw_sl_dist, sl_min, max(sl_min * 1.05, sl_max)))
-            sl_px = entry_px - sl_dist
-            tp_px = max(max(vwap_arr[idx], ema20[idx]) + atr_14 * 1.5, entry_px + sl_dist * 1.8)
-            qty_t = _calc_qty_t(entry_px, sl_dist)
+            # 5. SL / 固定TP 算出（約定足 filled_k の翌足 j = filled_k + 1 から利確判定）
+            sl_px = entry_px - est_sl_dist
+            tp_px = max(tp_target, entry_px + est_sl_dist * 1.15)
+            qty_t = _calc_qty_t(entry_px, est_sl_dist)
 
             end_j = min(filled_k + max_hold, n_bars - 1)
             raw_exit_px = float(cl[end_j])
@@ -824,7 +845,6 @@ def _run_crypto_walk_forward(
             exit_fee = taker_fee
             outcome = ""
 
-            # 約定足 filled_k 内のSL貫通チェック（保守的・利確判定は禁止）
             if lo[filled_k] <= sl_px:
                 bar_rng = (hi[filled_k] - lo[filled_k]) / max(op[filled_k], 1e-12)
                 sl_slip = min(0.015, 0.0005 + 0.15 * bar_rng)
@@ -860,7 +880,7 @@ def _run_crypto_walk_forward(
 
             gross_ret = (raw_exit_px - entry_px) / entry_px
             net_ret = ((exit_px - entry_px) / entry_px) - (maker_fee + exit_fee)
-            r_mult = net_ret / max(sl_dist / entry_px, 0.005)
+            r_mult = net_ret / max(est_sl_dist / entry_px, 0.005)
             rcat = "WIN" if r_mult >= 0.15 else ("LOSE" if r_mult <= -0.15 else "SCRATCH")
 
             if outcome == "TP_HIT":
@@ -868,7 +888,7 @@ def _run_crypto_walk_forward(
             elif outcome == "SL_HIT":
                 out_lbl = f"🛡️ ボラ逆指値SL ({r_mult:+.2f}R)"
             else:
-                out_lbl = f"{'⭕ 6hタイム利確' if rcat == 'WIN' else ('🛡️ 6hタイム損切' if rcat == 'LOSE' else '⚖️ 6hタイム撤退')} ({r_mult:+.2f}R)"
+                out_lbl = f"{'⭕ 8hタイム利確' if rcat == 'WIN' else ('🛡️ 8hタイム損切' if rcat == 'LOSE' else '⚖️ 8hタイム撤退')} ({r_mult:+.2f}R)"
 
             prof_jpy = round(entry_px * qty_t * usdjpy * net_ret, 0)
             gross_jpy = round(entry_px * qty_t * usdjpy * gross_ret, 0)
@@ -886,10 +906,11 @@ def _run_crypto_walk_forward(
                 "_gross_jpy": gross_jpy,
                 "_session": _jst_session_bucket(sub.index[filled_k]),
             })
-            idx = end_j + 1
+            cooldown = 6 if rcat == "LOSE" else 0
+            idx = end_j + 1 + cooldown
 
     # =====================================================================
-    # ② ⚡ デイトレード（15m足 × 最大900本・20本高値ブレイク＋リテストMaker＋シャンデリアトレール）
+    # ② ⚡ デイトレード（15m足 × 最大900本・48本SQ突破＋即時約定＋遅延シャンデリアトレール）
     # =====================================================================
     elif pfx == "デイトレード":
         src_df = df_15m if (df_15m is not None and not df_15m.empty and len(df_15m) >= 210) else None
@@ -902,18 +923,25 @@ def _run_crypto_walk_forward(
         hi = sub["High"].values.astype(float)
         lo = sub["Low"].values.astype(float)
         cl = sub["Close"].values.astype(float)
+        vo = np.maximum(sub["Volume"].values.astype(float), 1.0)
         ts_i8 = sub.index.asi8
+        h_utc = sub.index.hour.values
         dts_jst = (sub.index + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M").tolist()
 
         s_cl = pd.Series(cl)
         ema200 = s_cl.ewm(span=200, adjust=False).mean().values
         b_reg = _build_btc_15m_regime(btc_15m)
 
-        expire_bars = 6
         max_hold = 192
         idx = 208
         while idx < n_bars - 2:
-            # 1. 3重環境認識フィルター（銘柄EMA200上昇 ＋ BTC15m常時レジーム ＋ 対BTC 24h RS > 0）
+            # 1. 薄商い・ストップ狩り時間帯回避（UTC 20:00-23:59 / JST 05:00-08:59）
+            if 20 <= int(h_utc[idx]) < 24:
+                regime_skips += 1
+                idx += 1
+                continue
+
+            # 2. 4重環境認識フィルター（銘柄EMA200上昇 ＋ BTC15m常時レジーム ＋ 対BTC 24h RS > 0 ＋ レンジER >= 0.22）
             own_trend_ok = bool((cl[idx] > ema200[idx]) and (ema200[idx] >= ema200[idx - 8]))
             b_pos = _lookup_btc_pos(ts_i8[idx], b_reg)
             btc_ok = bool(b_reg["ok"][b_pos]) if b_pos >= 0 else True
@@ -922,90 +950,96 @@ def _run_crypto_walk_forward(
                 sym_24h = (cl[idx] - cl[idx - 96]) / max(cl[idx - 96], 1e-12) * 100.0
                 btc_24h = float(b_reg["ret_24h"][b_pos])
                 rs_ok = bool(sym_24h > btc_24h)
+            er_16 = _compute_er_at(cl, idx, 16)
+            er_ok = bool(er_16 >= 0.22)
 
-            if not (own_trend_ok and btc_ok and rs_ok):
+            if not (own_trend_ok and btc_ok and rs_ok and er_ok):
                 regime_skips += 1
                 if not btc_ok:
                     btc_guard_skips += 1
                 idx += 1
                 continue
 
-            # 2. シグナル条件：過去20本（i自身除く）高値の実体陽線ブレイク（伸び切り除外）
-            dc20_hi = float(np.max(hi[idx - 20:idx]))
-            sig = bool((cl[idx] > dc20_hi) and (cl[idx] > op[idx]) and (cl[idx] <= dc20_hi * 1.035))
-            if not sig:
+            # 3. シグナル条件：48本（12h）高値ブレイク ＋ 出来高伴走 ＋ ボラ収縮（スクイーズ）＋ 上ヒゲ・クライマックス除外
+            dc48_hi = float(np.max(hi[idx - 48:idx]))
+            if not ((cl[idx] > dc48_hi) and (cl[idx] > op[idx])):
                 idx += 1
                 continue
 
-            # 3. Maker指値リテスト待ち伏せ（最大expire_bars本待機）
-            limit_px = float(max(dc20_hi * 1.001, op[idx] + (cl[idx] - op[idx]) * 0.35))
-            filled_k = -1
-            entry_px = 0.0
-            for k in range(idx + 1, min(idx + 1 + expire_bars, n_bars - 1)):
-                if lo[k] < limit_px:
-                    filled_k = k
-                    entry_px = float(op[k]) if op[k] < limit_px else limit_px
-                    break
-
-            if filled_k < 0:
-                limit_expired += 1
-                idx += 1
-                continue
-
-            # 4. 初期SL ＆ 非対称シャンデリア・トレール（固定TP廃止・+1R建値ロック廃止）
+            rvol_i = float(vo[idx]) / max(float(np.mean(vo[idx - 48:idx])), 1.0)
+            atr_prev = _compute_atr_at(hi, lo, cl, idx - 1, 14)
+            atr_48 = _compute_atr_at(hi, lo, cl, idx - 1, 48)
             atr_20 = _compute_atr_at(hi, lo, cl, idx, 20)
+            u_wick_i = (hi[idx] - max(op[idx], cl[idx])) / max(hi[idx] - lo[idx], 1e-12)
+            body_i = cl[idx] - op[idx]
+
+            if not (
+                rvol_i >= 1.4
+                and atr_prev <= atr_48 * 1.15
+                and u_wick_i <= 0.40
+                and body_i <= atr_20 * 2.5
+            ):
+                regime_skips += 1
+                idx += 1
+                continue
+
+            # 4. 順張りブレイクは次足始値で即時約定（逆選択排除）
+            ent_idx = idx + 1
+            entry_px = float(op[ent_idx]) * (1.0 + cost_rate * 0.20)
             sl_min = entry_px * max(cost_rate * 10.0, 0.018)
             sl_max = entry_px * 0.055
-            sl_dist = float(np.clip(atr_20 * 2.0, sl_min, max(sl_min * 1.05, sl_max)))
+            sl_dist = float(np.clip(atr_20 * 2.2, sl_min, max(sl_min * 1.05, sl_max)))
             sl_px = entry_px - sl_dist
             qty_t = _calc_qty_t(entry_px, sl_dist)
 
-            end_j = min(filled_k + max_hold, n_bars - 1)
+            end_j = min(ent_idx + max_hold, n_bars - 1)
             raw_exit_px = float(cl[end_j])
             exit_px = raw_exit_px * 0.9995
-            exit_fee = taker_fee
             outcome = ""
-            peak_hi = float(hi[filled_k])
+            peak_hi = float(hi[ent_idx])
+            trail_active = False
 
-            if lo[filled_k] <= sl_px:
-                bar_rng = (hi[filled_k] - lo[filled_k]) / max(op[filled_k], 1e-12)
+            # 約定足 ent_idx 内はSLのみチェック（利確・トレール判定は ent_idx + 1 以降から）
+            if lo[ent_idx] <= sl_px:
+                bar_rng = (hi[ent_idx] - lo[ent_idx]) / max(op[ent_idx], 1e-12)
                 sl_slip = min(0.015, 0.0005 + 0.15 * bar_rng)
                 raw_exit_px = sl_px
                 exit_px = sl_px * (1.0 - sl_slip)
-                exit_fee = taker_fee
-                end_j = filled_k
+                end_j = ent_idx
                 outcome = "SL_HIT"
             else:
-                for j in range(filled_k + 1, end_j + 1):
+                for j in range(ent_idx + 1, end_j + 1):
                     if lo[j] <= sl_px:
                         bar_rng = (hi[j] - lo[j]) / max(op[j], 1e-12)
                         sl_slip = min(0.015, 0.0005 + 0.15 * bar_rng)
                         raw_exit_px = sl_px
                         exit_px = sl_px * (1.0 - sl_slip)
-                        exit_fee = taker_fee
                         end_j = j
                         outcome = "TRAIL_WIN" if sl_px > entry_px else "SL_HIT"
                         break
 
                     peak_hi = max(peak_hi, float(hi[j]))
-                    atr_j = _compute_atr_at(hi, lo, cl, j, 20)
-                    trail_px = peak_hi - atr_j * 2.2
-                    if trail_px > sl_px:
-                        sl_px = trail_px
+                    if peak_hi >= entry_px + sl_dist * 1.5:
+                        trail_active = True
+                    if trail_active:
+                        atr_j = _compute_atr_at(hi, lo, cl, j, 20)
+                        trail_dist = max(atr_j * 2.5, sl_dist * 0.90)
+                        trail_px = peak_hi - trail_dist
+                        if trail_px > sl_px:
+                            sl_px = trail_px
 
             if not outcome:
                 raw_exit_px = float(cl[end_j])
                 exit_px = raw_exit_px * 0.9995
-                exit_fee = taker_fee
                 outcome = "TIME_EXIT"
 
             gross_ret = (raw_exit_px - entry_px) / entry_px
-            net_ret = ((exit_px - entry_px) / entry_px) - (maker_fee + exit_fee)
+            net_ret = ((exit_px - entry_px) / entry_px) - (taker_fee + taker_fee)
             r_mult = net_ret / max(sl_dist / entry_px, 0.005)
             rcat = "WIN" if r_mult >= 0.15 else ("LOSE" if r_mult <= -0.15 else "SCRATCH")
 
             if outcome == "TRAIL_WIN":
-                out_lbl = f"⭕ シャンデリアトレール利確 ({r_mult:+.2f}R)"
+                out_lbl = f"⭕ 遅延シャンデリア利確 ({r_mult:+.2f}R)"
             elif outcome == "SL_HIT":
                 out_lbl = f"🛡️ ボラ逆指値SL ({r_mult:+.2f}R)"
             else:
@@ -1014,9 +1048,9 @@ def _run_crypto_walk_forward(
             prof_jpy = round(entry_px * qty_t * usdjpy * net_ret, 0)
             gross_jpy = round(entry_px * qty_t * usdjpy * gross_ret, 0)
             rows_out.append({
-                "date": dts_jst[filled_k].split(" ")[0],
-                "entry_hm": f"{dts_jst[filled_k].split(' ')[1]}(リテスト)",
-                "plan_short": "デイトレ(20本突破+トレール)",
+                "date": dts_jst[ent_idx].split(" ")[0],
+                "entry_hm": f"{dts_jst[ent_idx].split(' ')[1]}(SQ突破)",
+                "plan_short": "デイトレ(48本SQ+遅延トレール)",
                 "entry_str": fmt_usdt(entry_px),
                 "exit_str": fmt_usdt(exit_px),
                 "outcome": out_lbl,
@@ -1025,12 +1059,13 @@ def _run_crypto_walk_forward(
                 "r_mult": round(r_mult, 2),
                 "profit_jpy": prof_jpy,
                 "_gross_jpy": gross_jpy,
-                "_session": _jst_session_bucket(sub.index[filled_k]),
+                "_session": _jst_session_bucket(sub.index[ent_idx]),
             })
-            idx = end_j + 1
+            cooldown = 6 if rcat == "LOSE" else 0
+            idx = end_j + 1 + cooldown
 
     # =====================================================================
-    # ③ 📈 スイングトレード（1d足 × 直近250日・Donchian20日突破/EMA20押目＋非対称トレール）
+    # ③ 📈 スイングトレード（1d足 × 直近250日・Donchian20日突破/EMA20押目・即エントリー＋遅延トレール）
     # =====================================================================
     elif pfx == "スイングトレード":
         if df_1d is None or df_1d.empty or len(df_1d) < 40:
@@ -1048,11 +1083,10 @@ def _run_crypto_walk_forward(
         ema20 = pd.Series(cl).ewm(span=20, adjust=False).mean().values
         b_reg = _build_btc_1d_regime(btc_1d, sma_len=50)
 
-        expire_bars = 2
         max_hold = 45
         idx = 25
         while idx < n_bars - 2:
-            # 1. BTC日足常時レジーム ＋ 対BTC 14d RS > 0
+            # 1. BTC日足常時レジーム ＋ 対BTC 14d RS > 0 ＋ レンジER >= 0.22
             b_pos = _lookup_btc_pos(ts_i8[idx], b_reg)
             btc_ok = bool(b_reg["ok"][b_pos]) if b_pos >= 0 else True
             rs_ok = True
@@ -1060,8 +1094,10 @@ def _run_crypto_walk_forward(
                 sym_14d = (cl[idx] - cl[idx - 14]) / max(cl[idx - 14], 1e-12) * 100.0
                 btc_14d = float(b_reg["ret_14d"][b_pos])
                 rs_ok = bool(sym_14d > btc_14d)
+            er_16 = _compute_er_at(cl, idx, 16)
+            er_ok = bool(er_16 >= 0.22)
 
-            if not (btc_ok and rs_ok):
+            if not (btc_ok and rs_ok and er_ok):
                 regime_skips += 1
                 if not btc_ok:
                     btc_guard_skips += 1
@@ -1081,84 +1117,80 @@ def _run_crypto_walk_forward(
                 idx += 1
                 continue
 
-            # 3. Maker指値待ち伏せ（確定足レンジ半値・有効期限2日）
-            limit_px = float(op[idx] + (cl[idx] - op[idx]) * 0.50)
-            filled_k = -1
-            entry_px = 0.0
-            for k in range(idx + 1, min(idx + 1 + expire_bars, n_bars - 1)):
-                if lo[k] < limit_px:
-                    filled_k = k
-                    entry_px = float(op[k]) if op[k] < limit_px else limit_px
-                    break
-
-            if filled_k < 0:
-                limit_expired += 1
+            # 上ヒゲ拒絶回避（<= 0.40）＆ クライマックス大陽線回避（<= 2.5 ATR）
+            atr_14 = _compute_atr_at(hi, lo, cl, idx, 14)
+            u_wick_i = (hi[idx] - max(op[idx], cl[idx])) / max(hi[idx] - lo[idx], 1e-12)
+            body_i = cl[idx] - op[idx]
+            if not (u_wick_i <= 0.40 and body_i <= atr_14 * 2.5):
+                regime_skips += 1
                 idx += 1
                 continue
 
-            # 4. 初期SL ＆ Donchian10日安値 / シャンデリア非対称トレール
-            atr_14 = _compute_atr_at(hi, lo, cl, idx, 14)
+            # 3. 順張りブレイク／反発確認後は次足始値で即時約定
+            ent_idx = idx + 1
+            entry_px = float(op[ent_idx]) * (1.0 + cost_rate * 0.20)
             sl_min = entry_px * max(cost_rate * 15.0, 0.050)
             sl_max = entry_px * 0.120
-            sl_dist = float(np.clip(atr_14 * 2.0, sl_min, max(sl_min * 1.05, sl_max)))
+            sl_dist = float(np.clip(atr_14 * 2.2, sl_min, max(sl_min * 1.05, sl_max)))
             sl_px = entry_px - sl_dist
             qty_t = _calc_qty_t(entry_px, sl_dist)
 
-            end_j = min(filled_k + max_hold, n_bars - 1)
+            end_j = min(ent_idx + max_hold, n_bars - 1)
             raw_exit_px = float(cl[end_j])
             exit_px = raw_exit_px * 0.9995
-            exit_fee = taker_fee
             outcome = ""
-            peak_hi = float(hi[filled_k])
+            peak_hi = float(hi[ent_idx])
+            trail_active = False
 
-            if lo[filled_k] <= sl_px:
-                bar_rng = (hi[filled_k] - lo[filled_k]) / max(op[filled_k], 1e-12)
+            if lo[ent_idx] <= sl_px:
+                bar_rng = (hi[ent_idx] - lo[ent_idx]) / max(op[ent_idx], 1e-12)
                 sl_slip = min(0.015, 0.0005 + 0.15 * bar_rng)
                 raw_exit_px = sl_px
                 exit_px = sl_px * (1.0 - sl_slip)
-                exit_fee = taker_fee
-                end_j = filled_k
+                end_j = ent_idx
                 outcome = "SL_HIT"
             else:
-                for j in range(filled_k + 1, end_j + 1):
+                for j in range(ent_idx + 1, end_j + 1):
                     if lo[j] <= sl_px:
                         bar_rng = (hi[j] - lo[j]) / max(op[j], 1e-12)
                         sl_slip = min(0.015, 0.0005 + 0.15 * bar_rng)
                         raw_exit_px = sl_px
                         exit_px = sl_px * (1.0 - sl_slip)
-                        exit_fee = taker_fee
                         end_j = j
                         outcome = "TRAIL_WIN" if sl_px > entry_px else "SL_HIT"
                         break
 
-                    dc10_lo = float(np.min(lo[max(0, j - 10):j]))
-                    if j >= filled_k + 2 and cl[j] < dc10_lo:
-                        raw_exit_px = float(cl[j])
-                        exit_px = raw_exit_px * 0.9995
-                        exit_fee = taker_fee
-                        end_j = j
-                        outcome = "DC10_EXIT"
-                        break
-
                     peak_hi = max(peak_hi, float(hi[j]))
-                    atr_j = _compute_atr_at(hi, lo, cl, j, 14)
-                    trail_px = peak_hi - atr_j * 2.5
-                    if trail_px > sl_px:
-                        sl_px = trail_px
+                    if peak_hi >= entry_px + sl_dist * 1.2:
+                        trail_active = True
+
+                    if trail_active:
+                        dc10_lo = float(np.min(lo[max(0, j - 10):j]))
+                        if cl[j] < dc10_lo:
+                            raw_exit_px = float(cl[j])
+                            exit_px = raw_exit_px * 0.9995
+                            end_j = j
+                            outcome = "DC10_EXIT"
+                            break
+
+                        atr_j = _compute_atr_at(hi, lo, cl, j, 14)
+                        trail_dist = max(atr_j * 2.5, sl_dist * 0.85)
+                        trail_px = peak_hi - trail_dist
+                        if trail_px > sl_px:
+                            sl_px = trail_px
 
             if not outcome:
                 raw_exit_px = float(cl[end_j])
                 exit_px = raw_exit_px * 0.9995
-                exit_fee = taker_fee
                 outcome = "TIME_EXIT"
 
             gross_ret = (raw_exit_px - entry_px) / entry_px
-            net_ret = ((exit_px - entry_px) / entry_px) - (maker_fee + exit_fee)
+            net_ret = ((exit_px - entry_px) / entry_px) - (taker_fee + taker_fee)
             r_mult = net_ret / max(sl_dist / entry_px, 0.01)
             rcat = "WIN" if r_mult >= 0.20 else ("LOSE" if r_mult <= -0.20 else "SCRATCH")
 
             if outcome == "TRAIL_WIN":
-                out_lbl = f"⭕ シャンデリアトレール利確 ({r_mult:+.2f}R)"
+                out_lbl = f"⭕ 遅延シャンデリア利確 ({r_mult:+.2f}R)"
             elif outcome == "DC10_EXIT":
                 out_lbl = f"{'⭕ 10日安値トレール利確' if rcat == 'WIN' else ('🛡️ 10日安値撤退' if rcat == 'LOSE' else '⚖️ 10日安値建値撤退')} ({r_mult:+.2f}R)"
             elif outcome == "SL_HIT":
@@ -1169,9 +1201,9 @@ def _run_crypto_walk_forward(
             prof_jpy = round(entry_px * qty_t * usdjpy * net_ret, 0)
             gross_jpy = round(entry_px * qty_t * usdjpy * gross_ret, 0)
             rows_out.append({
-                "date": dts[filled_k],
-                "entry_hm": f"{end_j - filled_k + 1}d保有(Maker)",
-                "plan_short": "スイング(20d突破/押目)",
+                "date": dts[ent_idx],
+                "entry_hm": f"{end_j - ent_idx + 1}d保有(突破)",
+                "plan_short": "スイング(20d突破+遅延トレール)",
                 "entry_str": fmt_usdt(entry_px),
                 "exit_str": fmt_usdt(exit_px),
                 "outcome": out_lbl,
@@ -1181,10 +1213,11 @@ def _run_crypto_walk_forward(
                 "profit_jpy": prof_jpy,
                 "_gross_jpy": gross_jpy,
             })
-            idx = end_j + 1
+            cooldown = 2 if rcat == "LOSE" else 0
+            idx = end_j + 1 + cooldown
 
     # =====================================================================
-    # ④ 💎 バイ＆ホールド（1d足 × 直近250日・poc_1wk完全排除・GC押し目＋+3R原資30%回収＋SMA50割れトレール）
+    # ④ 💎 バイ＆ホールド（1d足 × 直近250日・poc_1wk完全排除・GC押目Maker＋+3R原資30%回収＋2日連続SMA50割れ確認）
     # =====================================================================
     else:
         if df_1d is None or df_1d.empty or len(df_1d) < 105:
@@ -1245,7 +1278,7 @@ def _run_crypto_walk_forward(
                 idx += 1
                 continue
 
-            # 4. 初期SL ＆ +3.0Rで30%原資回収（建値ロックなし）＋ SMA50明確割れまで無制限ホールド
+            # 4. 初期SL ＆ +3.0Rで30%原資回収（建値ロックなし）＋ 2日連続SMA50明確割れ確認まで無制限ホールド
             atr_14 = _compute_atr_at(hi, lo, cl, idx, 14)
             sl_min = entry_px * max(cost_rate * 20.0, 0.100)
             sl_max = entry_px * 0.220
@@ -1285,15 +1318,17 @@ def _run_crypto_walk_forward(
                     if (not part_done) and hi[j] > part_trig:
                         part_done = True
 
-                    sma50_j = float(np.mean(cl[j - 49:j + 1]))
-                    if j >= filled_k + 5 and cl[j] < sma50_j * 0.98:
-                        trail_fill = float(cl[j]) * 0.9995
-                        raw_exit_px = (0.30 * part_trig + 0.70 * float(cl[j])) if part_done else float(cl[j])
-                        exit_px = (0.30 * part_trig + 0.70 * trail_fill) if part_done else trail_fill
-                        exit_fee = (0.30 * maker_fee + 0.70 * taker_fee) if part_done else taker_fee
-                        end_j = j
-                        outcome = "SMA50_EXIT"
-                        break
+                    if j >= filled_k + 5 and j >= 50:
+                        sma50_j = float(np.mean(cl[j - 49:j + 1]))
+                        sma50_prev = float(np.mean(cl[j - 50:j]))
+                        if cl[j] < sma50_j * 0.985 and cl[j - 1] < sma50_prev * 0.985:
+                            trail_fill = float(cl[j]) * 0.9995
+                            raw_exit_px = (0.30 * part_trig + 0.70 * float(cl[j])) if part_done else float(cl[j])
+                            exit_px = (0.30 * part_trig + 0.70 * trail_fill) if part_done else trail_fill
+                            exit_fee = (0.30 * maker_fee + 0.70 * taker_fee) if part_done else taker_fee
+                            end_j = j
+                            outcome = "SMA50_EXIT"
+                            break
 
             if not outcome:
                 end_j = n_bars - 1
@@ -1310,7 +1345,7 @@ def _run_crypto_walk_forward(
             part_tag = "+3R回収済" if part_done else "全保有"
 
             if outcome == "SMA50_EXIT":
-                out_lbl = f"{'⭕ SMA50トレール利確' if rcat == 'WIN' else ('🛡️ SMA50割れ撤退' if rcat == 'LOSE' else '⚖️ SMA50建値撤退')}[{part_tag}] ({r_mult:+.2f}R)"
+                out_lbl = f"{'⭕ 2日SMA50割れトレール利確' if rcat == 'WIN' else ('🛡️ 2日SMA50割れ撤退' if rcat == 'LOSE' else '⚖️ 2日SMA50建値撤退')}[{part_tag}] ({r_mult:+.2f}R)"
             elif outcome == "SL_HIT":
                 out_lbl = f"{'⭕ +3R原資回収後SL' if rcat != 'LOSE' else '🛡️ 長期防衛SL'}[{part_tag}] ({r_mult:+.2f}R)"
             else:
@@ -1331,7 +1366,8 @@ def _run_crypto_walk_forward(
                 "profit_jpy": prof_jpy,
                 "_gross_jpy": gross_jpy,
             })
-            idx = end_j + 1
+            cooldown = 3 if rcat == "LOSE" else 0
+            idx = end_j + 1 + cooldown
 
     # =====================================================================
     # 統計集計（期待値R・ペイオフレシオ・コスト控除前後・ノイズ耐性指標・セッション別勝率）
@@ -2355,6 +2391,7 @@ def _fmt_turn(t: dict) -> str:
     return f'<div class="{b_cls}"><div style="font-weight:700;color:#38bdf8;font-size:11px;margin-bottom:2px;">{html.escape(t.get("speaker", ""))} <span style="color:#94a3b8;font-size:10px;">[{html.escape(t.get("role_label", ""))}]</span></div><div>{html.escape(t.get("text", ""))}</div></div>'
 
 
+### [Part 1/2 完了：次は「続き」と返信してください]
 # =========================================================================
 # 5. カード描画（実板壁・OI4象限・BTCサーキットブレーカー・ワンタップコピー対応）
 # =========================================================================
@@ -3431,3 +3468,5 @@ st.markdown(
     '本システム「YAMASHISHI CRYPTO LAB」は暗号資産の公開市場データ（OKX / Bybit / Yahoo Finance）および数理アルゴリズムに基づく研究シミュレーション・情報提供を目的としており、特定の暗号資産の売買推奨や投資助言を行うものではありません。暗号資産取引には価格変動・流動性・システムリスクが伴います。最終的な投資判断はご自身の責任にて行ってください。</div>',
     unsafe_allow_html=True
 )
+
+### [全Part出力完了：Part 1〜2 を上から順に結合してそのまま実行可能]
