@@ -1844,82 +1844,209 @@ def sync_dd_to_shared(sym: str, dd_result: dict, persist: bool = True) -> dict:
 # 7. 暗号資産IPO（公式新規上場・IEO/Launchpoolアナウンス ＆ 上場前・新規上場トラッカー）
 # =========================================================================
 def _extract_ticker_from_title(title: str) -> str:
-    """公式アナウンスタイトルの括弧内ティッカー（例: (XYZ)）を安全抽出"""
+    """公式アナウンス・IEOニュースタイトルからティッカー（例: (XYZ) / XYZ/USDT / XYZ/JPY）を安全抽出"""
     exclude = {
         "USDT", "USDC", "USD", "JPY", "EUR", "UTC", "JST", "SPOT", "PERP",
         "APR", "APY", "VIP", "API", "FAQ", "NEW", "LIVE", "IEO", "IDO",
-        "DEX", "CEX", "ETH", "BTC", "SOL", "BNB", "OKX", "BYBIT", "APP"
+        "DEX", "CEX", "ETH", "BTC", "SOL", "BNB", "OKX", "BYBIT", "APP",
+        "GMO", "SBI", "NFT", "DAO", "RWA", "ETF", "SEC", "AIR", "WEB"
     }
-    for m in re.findall(r"[\(（]([A-Z0-9]{2,10})[\)）]", str(title or "").upper()):
+    tu = str(title or "").upper()
+    for m in re.findall(r"[\(（]([A-Z0-9]{2,10})[\)）]", tu):
+        if m not in exclude and not m.isdigit():
+            return m
+    for m in re.findall(r"\b([A-Z0-9]{2,10})/(?:USDT|USDC|JPY|USD)\b", tu):
         if m not in exclude and not m.isdigit():
             return m
     return ""
 
 
 @st.cache_data(ttl=180)
-def fetch_crypto_ipo_announcements() -> list:
-    """Bybit公式アナウンスAPI（新規上場・IEO・Launchpool・Pre-Market）を100%実データで取得"""
-    items = []
-    seen_urls = set()
-    now_ts_ms = int(time.time() * 1000)
+def fetch_crypto_ieo_news_feed() -> list:
+    """国内取引所IEO（Coincheck/bitFlyer/GMOコイン等）＆ 海外Launchpool/IEO最新ニュースを並列RSSから100%実データ取得"""
+    urls = [
+        (
+            f"https://news.google.com/rss/search?q={urllib.parse.quote('Coincheck IEO OR bitFlyer IEO OR GMOコイン IEO OR bitbank OR SBI VCトレード OR 仮想通貨 新規上場 OR IEO OR ローンチプール when:14d')}&hl=ja&gl=JP&ceid=JP:ja",
+            "JP",
+        ),
+        (
+            f"https://news.google.com/rss/search?q={urllib.parse.quote('Binance Launchpool OR OKX Jumpstart OR Bybit Launchpool OR Bitget Launchpool OR Crypto IEO OR New Listing when:7d')}&hl=en-US&gl=US&ceid=US:en",
+            "EN",
+        ),
+    ]
 
-    for locale in ("ja-JP", "en-US"):
-        try:
-            url = f"https://api.bybit.com/v5/announcements/index?locale={locale}&type=new_crypto&limit=20"
-            data = _http_get_json(url, timeout=4.5)
-            rows = ((data.get("result") or {}).get("list") or [])
-            for r in rows:
-                link = str(r.get("url") or "").strip()
-                title = str(r.get("title") or "").strip()
-                if not title or (link and link in seen_urls):
-                    continue
-                if link:
-                    seen_urls.add(link)
-                ts_ms = int(r.get("dateTimestamp") or r.get("startDateTimestamp") or 0)
-                if ts_ms > 0:
-                    dt_jst = datetime.fromtimestamp(ts_ms / 1000.0, tz=JST)
-                    pub_jst = dt_jst.strftime("%Y-%m-%d %H:%M JST")
-                    age_h = max(0.0, (now_ts_ms - ts_ms) / 3_600_000.0)
+    jp_dom_kw = ["COINCHECK", "コインチェック", "BITFLYER", "ビットフライヤー", "GMO", "BITBANK", "ビットバンク", "SBI", "DMM", "国内", "日本"]
+    lp_kw = ["IEO", "LAUNCHPOOL", "LAUNCHPAD", "JUMPSTART", "TOKEN SPLASH", "ローンチプール", "ローンチパッド", "ジャンプスタート", "PRE-MARKET", "プレマーケット"]
+
+    items = []
+    seen = set()
+    now_u = now_utc()
+
+    def _fetch_rss(u_item):
+        u_str, lang_str = u_item
+        return lang_str, http_get_bytes(u_str, headers={"User-Agent": "Mozilla/5.0"}, timeout=4.0)
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        futs = [ex.submit(_fetch_rss, u) for u in urls]
+        for f in futs:
+            try:
+                lang, raw_xml = f.result()
+                for it in ET.fromstring(raw_xml).findall("./channel/item")[:18]:
+                    title = re.sub(r"\s*-\s*[^-]+$", "", (it.findtext("title") or "").strip())
+                    if not title:
+                        continue
+                    nk = re.sub(r"\W+", "", title.lower())[:28]
+                    if nk in seen:
+                        continue
+                    seen.add(nk)
+
+                    pub_raw = (it.findtext("pubDate") or "").strip()
+                    age_h = 24.0
+                    pub_jst = "-"
+                    try:
+                        dt_p = parsedate_to_datetime(pub_raw)
+                        if dt_p:
+                            if dt_p.tzinfo is None:
+                                dt_p = dt_p.replace(tzinfo=UTC)
+                            dt_u = dt_p.astimezone(UTC)
+                            age_h = max(0.0, (now_u - dt_u).total_seconds() / 3600.0)
+                            pub_jst = dt_p.astimezone(JST).strftime("%Y-%m-%d %H:%M JST")
+                    except Exception:
+                        pass
+
+                    max_age_h = 336.0 if lang == "JP" else 168.0
+                    if age_h > max_age_h:
+                        continue
+
                     if age_h < 1.0:
                         age_lbl = f"{max(1, int(round(age_h * 60)))}分前"
                     elif age_h < 48.0:
                         age_lbl = f"{int(round(age_h))}時間前"
                     else:
                         age_lbl = f"{int(age_h // 24)}日前"
-                else:
-                    pub_jst = "-"
-                    age_h = 999.0
-                    age_lbl = "-"
 
-                tags = [str(t) for t in (r.get("tags") or []) if str(t).strip()]
-                tu = (title + " " + " ".join(tags)).upper()
-                if "LAUNCHPOOL" in tu or "LAUNCHPAD" in tu or "TOKEN SPLASH" in tu:
-                    cat_lbl, cat_col = "🚀 Launchpool / IEO", "#a855f7"
-                elif "PRE-MARKET" in tu or "プレマーケット" in title:
-                    cat_lbl, cat_col = "⏳ Pre-Market上場前", "#f59e0b"
-                elif "PERPETUAL" in tu or "無期限" in title:
-                    cat_lbl, cat_col = "⚡ 先物新規上場", "#38bdf8"
-                else:
-                    cat_lbl, cat_col = "🆕 現物新規上場", "#10b981"
+                    tu = title.upper()
+                    if lang == "JP" and (any(k in tu for k in jp_dom_kw) or "IEO" in tu):
+                        cat_lbl, cat_col = "🇯🇵 国内IEO・上場", "#10b981"
+                    elif any(k in tu for k in lp_kw):
+                        cat_lbl, cat_col = "🚀 海外Launchpool・IEO", "#a855f7"
+                    else:
+                        cat_lbl, cat_col = "🆕 新規上場ニュース", "#38bdf8"
 
-                items.append({
-                    "title": title,
-                    "desc": str(r.get("description") or "").strip()[:140],
-                    "url": link,
-                    "tags": tags[:4],
-                    "category": cat_lbl,
-                    "color": cat_col,
-                    "ticker": _extract_ticker_from_title(title),
-                    "pub_jst": pub_jst,
-                    "age_h": round(age_h, 2),
-                    "age_label": age_lbl,
-                    "ts_ms": ts_ms,
-                    "source": f"Bybit公式 ({locale})",
-                })
-            if len(items) >= 12:
-                break
-        except Exception:
-            continue
+                    items.append({
+                        "id": hashlib.md5(title.encode()).hexdigest()[:8],
+                        "title": title,
+                        "link": (it.findtext("link") or "").strip(),
+                        "source": (it.findtext("source") or ("JP Crypto News" if lang == "JP" else "Global Crypto News")).strip(),
+                        "lang": lang,
+                        "category": cat_lbl,
+                        "color": cat_col,
+                        "ticker": _extract_ticker_from_title(title),
+                        "age_h": round(age_h, 2),
+                        "age_label": age_lbl,
+                        "pub_jst": pub_jst,
+                        "is_recent": bool(age_h <= 24.0),
+                    })
+            except Exception:
+                continue
+
+    items.sort(key=lambda x: x["age_h"])
+    return items[:16]
+
+
+@st.cache_data(ttl=180)
+def fetch_crypto_ipo_announcements() -> list:
+    """Bybit公式アナウンスAPI（ja-JP / en-US 並列取得・新規上場・IEO・Launchpool・Pre-Market）を100%実データで取得"""
+    items = []
+    seen_urls = set()
+    seen_titles = set()
+    now_ts_ms = int(time.time() * 1000)
+
+    def _fetch_locale(loc: str):
+        url = f"https://api.bybit.com/v5/announcements/index?locale={loc}&type=new_crypto&limit=20"
+        return loc, _http_get_json(url, timeout=4.5)
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        futs = [ex.submit(_fetch_locale, loc) for loc in ("ja-JP", "en-US")]
+        locale_results = []
+        for f in futs:
+            try:
+                locale_results.append(f.result())
+            except Exception:
+                continue
+
+    # ja-JP を先に評価して日本語記事を優先し、en-US の固有IEO/Launchpool/Pre-Market記事を補完マージ
+    locale_results.sort(key=lambda x: 0 if x[0] == "ja-JP" else 1)
+
+    for locale, data in locale_results:
+        rows = ((data.get("result") or {}).get("list") or [])
+        for r in rows:
+            link = str(r.get("url") or "").strip()
+            title = str(r.get("title") or "").strip()
+            if not title:
+                continue
+            if link and link in seen_urls:
+                continue
+            norm_t = re.sub(r"\W+", "", title.lower())[:30]
+            if norm_t and norm_t in seen_titles:
+                continue
+
+            tags = [str(t) for t in (r.get("tags") or []) if str(t).strip()]
+            tu = (title + " " + " ".join(tags)).upper()
+            ticker = _extract_ticker_from_title(title)
+
+            # en-US 側は重複排除しつつ、ティッカー付きまたはIEO/Launchpool/Pre-Market/Spot重要アナウンスを取り込む
+            if locale == "en-US":
+                is_high_sig = any(
+                    k in tu for k in ("LAUNCHPOOL", "LAUNCHPAD", "TOKEN SPLASH", "PRE-MARKET", "SPOT", "NEW LISTING")
+                ) or bool(ticker)
+                if not is_high_sig:
+                    continue
+
+            if link:
+                seen_urls.add(link)
+            if norm_t:
+                seen_titles.add(norm_t)
+
+            ts_ms = int(r.get("dateTimestamp") or r.get("startDateTimestamp") or 0)
+            if ts_ms > 0:
+                dt_jst = datetime.fromtimestamp(ts_ms / 1000.0, tz=JST)
+                pub_jst = dt_jst.strftime("%Y-%m-%d %H:%M JST")
+                age_h = max(0.0, (now_ts_ms - ts_ms) / 3_600_000.0)
+                if age_h < 1.0:
+                    age_lbl = f"{max(1, int(round(age_h * 60)))}分前"
+                elif age_h < 48.0:
+                    age_lbl = f"{int(round(age_h))}時間前"
+                else:
+                    age_lbl = f"{int(age_h // 24)}日前"
+            else:
+                pub_jst = "-"
+                age_h = 999.0
+                age_lbl = "-"
+
+            if "LAUNCHPOOL" in tu or "LAUNCHPAD" in tu or "TOKEN SPLASH" in tu:
+                cat_lbl, cat_col = "🚀 Launchpool / IEO", "#a855f7"
+            elif "PRE-MARKET" in tu or "プレマーケット" in title:
+                cat_lbl, cat_col = "⏳ Pre-Market上場前", "#f59e0b"
+            elif "PERPETUAL" in tu or "無期限" in title:
+                cat_lbl, cat_col = "⚡ 先物新規上場", "#38bdf8"
+            else:
+                cat_lbl, cat_col = "🆕 現物新規上場", "#10b981"
+
+            items.append({
+                "title": title,
+                "desc": str(r.get("description") or "").strip()[:140],
+                "url": link,
+                "tags": tags[:4],
+                "category": cat_lbl,
+                "color": cat_col,
+                "ticker": ticker,
+                "pub_jst": pub_jst,
+                "age_h": round(age_h, 2),
+                "age_label": age_lbl,
+                "ts_ms": ts_ms,
+                "source": f"Bybit公式 ({locale})",
+            })
 
     items.sort(key=lambda x: x["ts_ms"], reverse=True)
     return items[:20]
